@@ -264,7 +264,27 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def login_claude(default: bool) -> int:
+    """Verify the existing CLI login. Never ask for a token or start an alternative OAuth flow."""
+    from freehand import session
+    from freehand.runtime import claude, copilot
+    try:
+        models = claude.models()
+    except copilot.CopilotError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Claude Code subscription verified ({len(models)} models). Sign out with `claude auth logout`.")
+    if default:
+        session.set_default_provider(providers.CLAUDE_AGENT)
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.service == providers.CLAUDE_AGENT:
+        if args.key_env:
+            print("Claude Agent uses `claude auth login`, not an API key.", file=sys.stderr)
+            return 2
+        return login_claude(args.default)
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
@@ -1319,7 +1339,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", providers.CLAUDE_AGENT,
+                                                                     *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
                         "vertex and vertex-claude use the Google Cloud sign-in")

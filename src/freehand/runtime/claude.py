@@ -16,8 +16,9 @@ CONFIG_ERROR = "Claude Agent uses Claude Code sign-in, not an API key, gateway o
 
 
 def valid(cfg: dict) -> bool:
+    cap = cfg.get("max_output_tokens")
     return (cfg.get("auth") in (None, "auto") and not cfg.get("api_key_env") and not cfg.get("gateway")
-            and not cfg.get("request_extra") and not cfg.get("max_output_tokens")
+            and not cfg.get("request_extra") and (cap is None or (type(cap) is int and cap > 0))
             and (cfg.get("api_base") or "https://claude.ai").rstrip("/") == "https://claude.ai")
 
 
@@ -45,9 +46,22 @@ class Bridge(copilot.Bridge):
         return sys.executable, env
 
 
+_efforts: dict[str, list[str]] = {}
+
+
+def efforts(model: str) -> list[str]:
+    return list(_efforts.get(model, ["low", "medium", "high", "xhigh", "max"]))
+
+
 def models() -> list[str]:
     bridge = Bridge()
     try:
-        return bridge.request("models", timeout=30)
+        records = bridge.request("models", timeout=30)
+        for row in records:
+            levels = row.get("efforts")
+            if isinstance(levels, list):
+                supported = [k for k in ("low", "medium", "high", "xhigh", "max") if k in levels]
+                _efforts[row["slug"]] = _efforts[row["alias"]] = supported
+        return list(dict.fromkeys(row["slug"] for row in records))
     finally:
         bridge.close()

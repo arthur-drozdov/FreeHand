@@ -42,7 +42,7 @@ list back at any time.
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
 | OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
-The Anthropic Messages provider requires an API key. The separate, experimental
+The Anthropic Messages provider requires an API key. The separate
 [Claude Agent provider](claude-agent.md) uses the installed Claude Code CLI and its sign-in.
 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the

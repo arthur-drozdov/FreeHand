@@ -104,3 +104,82 @@ def test_handoff(monkeypatch):
     monkeypatch.setattr(worker, "read", read)
     asyncio.run(worker.query(sdk, Client(), request, tools))
     assert len(events) == 2 and events[-1]["result"]["output"]["content"] == "answer"
+
+
+def test_attachments_and_replay():
+    provider = providers.ClaudeAgent()
+    item = provider.user([{"type": "input_text", "text": "what color?"},
+                          {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}])
+
+    async def collect():
+        return [row async for row in worker.prompt([provider.note("history"), item])]
+
+    blocks = asyncio.run(collect())[0]["message"]["content"]
+    assert blocks[-1] == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+    assert "history" in blocks[0]["text"] and blocks[-2]["text"] == "what color?"
+    for url in ("https://example.invalid/image", "file:///tmp/private", "data:image/png;base64,!not-base64"):
+        with pytest.raises(worker.Problem):
+            worker.prompt([provider.user([{"type": "input_image", "image_url": url}])])
+
+
+def test_followup_reuses_only_exact_history():
+    first = {"items": [{"role": "user", "content": "question"}], "max_output_tokens": 4096}
+    answer = {"role": "assistant", "content": "answer"}
+    new = {"role": "user", "content": "follow up"}
+    following = {**first, "items": first["items"] + [answer, new]}
+    assert worker.suffix(first, answer, following) == [new]
+    assert not worker.suffix(first, answer, {**following, "max_output_tokens": 8192})
+    assert not worker.suffix(first, answer, {**following, "items": [new, answer, new]})
+
+
+def test_parallel_blocks_count_one_prompt_without_losing_context():
+    tracker = worker.Usage()
+    usage = {"input_tokens": 12, "cache_read_input_tokens": 123, "output_tokens": 7}
+    first = tracker.response({}, "opus", usage, "m1")
+    second = tracker.response({}, "opus", {**usage, "output_tokens": 13}, "m1")
+    third = tracker.response({}, "opus", usage, "m2")
+    assert providers.Anthropic.usage(first)["input_tokens"] == providers.Anthropic.usage(third)["input_tokens"] == 135
+    assert providers.Anthropic.usage(second)["input_tokens"] == 0
+    assert second["_provider_context_tokens"] == 135 and second["usage"]["output_tokens"] == 6
+
+
+def test_login_and_discovery(monkeypatch, isolated_home):
+    class Bridge:
+        def request(self, operation, timeout):
+            assert operation == "models"
+            return [{"slug": "test-model", "alias": "test", "efforts": ["high", "low"]}]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(claude, "Bridge", Bridge)
+    monkeypatch.setattr(claude, "_efforts", {})
+    assert cli.main(["login", "claude-agent", "--key-env", "CUSTOM"]) == 2
+    assert cli.main(["login", "claude-agent", "--default"]) == 0
+    assert session.read_settings()["provider"] == "claude-agent"
+    assert not (isolated_home / "auth.json").exists()
+    assert claude.efforts("test-model") == claude.efforts("test") == ["low", "high"]
+
+
+def test_compaction_request_preserves_cap_and_disables_tools(monkeypatch):
+    from freehand.runtime import compaction
+    provider = providers.ClaudeAgent()
+    fake = NS(cfg={"model": "opus", "max_output_tokens": 4096}, sending=lambda *args: None,
+              _on_stream=lambda *args: None, _check_cancel=lambda: None)
+    request = compaction.SummaryRequest(fake)
+    request.items = [provider.note("summarize")]
+
+    def check(operation, body, **kwargs):
+        assert not body["tools"] and body["max_output_tokens"] == 4096
+        return {"usage": {"input_tokens": 5}}
+
+    provider.bridge = NS(request=check)
+    assert provider.send(request, None, "claude-agent")["usage"]["input_tokens"] == 5
+
+
+def test_activity_forwards_counts_only(monkeypatch):
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda **event: events.append(event))
+    worker.stream({"type": "thinking_delta", "thinking": "private"})
+    worker.stream({"type": "input_json_delta", "partial_json": "partial"})
+    assert events == [{"event": "response.generation.progress", "data": {"chars": 7}}] * 2

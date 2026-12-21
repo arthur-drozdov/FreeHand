@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shutil
 import sys
@@ -29,24 +30,53 @@ def subscription(info):
 
 
 def prompt(items):
-    # The CLI accepts a user prompt, not a Messages API history. Replay edits with explicit role boundaries.
+    # Claude Code accepts a single user message. Keep history labels on replay, never stringify pixels.
+    parts = []
     for item in items:
-        if not isinstance(item.get("content") or "", str):
-            raise Problem("Claude Agent currently supports text only. Remove attachments before switching.")
-    if len(items) == 1 and items[0]["role"] == "user":
-        return items[0]["content"]
-    return "\n".join(json.dumps(item, ensure_ascii=False) for item in items)
+        content = item.get("content")
+        if not isinstance(content, list):
+            if len(items) == 1 and item["role"] == "user" and isinstance(content, str):
+                return content
+            parts.append({"type": "text", "text": json.dumps(item, ensure_ascii=False) + "\n"})
+            continue
+        if item.get("role") != "user":
+            raise Problem("Only user messages can contain images.")
+        if len(items) > 1:
+            parts.append({"type": "text", "text": "user:\n"})
+        for part in content:
+            if part.get("type") == "text":
+                parts.append({"type": "text", "text": part["text"]})
+                continue
+            url = part.get("image_url") or {}
+            data = url.get("url", "") if isinstance(url, dict) else url
+            header, _, encoded = data.partition(";base64,")
+            if (part.get("type") != "image_url" or not encoded or header not in
+                    ("data:image/png", "data:image/jpeg", "data:image/webp", "data:image/gif")):
+                raise Problem("Claude Agent needs inline PNG, JPEG, WebP or GIF images, not links.")
+            try:
+                base64.b64decode(encoded, validate=True)
+            except ValueError:
+                raise Problem("Invalid inline image encoding.") from None
+            parts.append({"type": "image", "source": {"type": "base64", "media_type": header[5:], "data": encoded}})
+    if all(p["type"] == "text" for p in parts):
+        return "".join(p["text"] for p in parts)
+
+    async def message():
+        yield {"type": "user", "message": {"role": "user", "content": parts}, "parent_tool_use_id": None}
+    return message()
+
+
+def suffix(request, output, following):
+    keys = ("operation", "model", "tools", "prompt", "effort", "max_output_tokens")
+    if not following or any(request.get(k) != following.get(k) for k in keys):
+        return []
+    history = request["items"] + [output]
+    return following["items"][len(history):] if following["items"][:len(history)] == history else []
 
 
 def continuation(request, output, following):
     """Never resume past an edit, an intervening user message, a model change or an unmatched tool result."""
-    if not following or any(request.get(k) != following.get(k) for k in ("operation", "model", "tools", "prompt",
-                                                                       "effort")):
-        return None
-    history = request["items"] + [output]
-    if following["items"][:len(history)] != history:
-        return None
-    tail = following["items"][len(history):]
+    tail = suffix(request, output, following)
     if not tail or tail[0].get("tool_call_id") != output["tool_calls"][0]["id"] or tail[0].get("role") != "tool":
         return None
     if any(row.get("role") != "user" or not isinstance(row.get("content"), str)
@@ -55,11 +85,31 @@ def continuation(request, output, following):
     return "\n".join(row["content"] for row in tail)
 
 
+class Usage:
+    """A single model message can deliver several tool blocks with the same cumulative counts."""
+
+    def __init__(self):
+        self.message_id = None
+        self.previous = {}
+
+    def response(self, output, model, usage, message_id):
+        previous = self.previous if message_id and message_id == self.message_id else {}
+        counts = {key: int(usage.get(key) or 0) for key in ("input_tokens", "cache_read_input_tokens",
+                                                          "cache_creation_input_tokens", "output_tokens")}
+        self.message_id = message_id
+        self.previous = {k: max(v, previous.get(k, 0)) for k, v in counts.items()}
+        delta = {k: v - previous.get(k, 0) for k, v in self.previous.items()}
+        context = sum(v for k, v in self.previous.items() if k != "output_tokens")
+        return {"output": output, "usage": delta, "model": model, "status": "completed",
+                "_provider_context_tokens": context}
+
+
 class Handoff:
     """The MCP callback cannot execute anything. Only Freehand can supply the result."""
 
     def __init__(self):
         self.pending = asyncio.Queue()
+        self.waiting = []
 
     def tool(self, sdk, spec):
         async def wait(args):
@@ -69,30 +119,50 @@ class Handoff:
             return {"content": [{"type": "text", "text": value}]}
         return sdk.SdkMcpTool(spec["name"], spec["description"], spec["parameters"], wait)
 
-    async def handoff(self, request, output):
+    async def handoff(self, request, output, response):
         call = output["tool_calls"][0]["function"]
-        name, args, future = await asyncio.wait_for(self.pending.get(), 20)
-        if name != call["name"] or json.loads(call["arguments"]) != args:
-            raise Problem("Unexpected Claude tool order; no command executed.")
+        expected = (call["name"], json.loads(call["arguments"]))
+        while True:
+            for index, pending in enumerate(self.waiting):
+                if pending[:2] == expected:
+                    _, _, future = self.waiting.pop(index)
+                    break
+            else:
+                self.waiting.append(await asyncio.wait_for(self.pending.get(), 20))
+                continue
+            break
+        emit(result=response)
         following = await read()
         result = continuation(request, output, following)
         if result is not None:
             future.set_result(result)
+        else:
+            future.cancel()
         return following, result is not None
 
 
-async def query(sdk, client, request, tools):
-    await client.query(prompt(request["items"]))
+def stream(delta):
+    kind = delta.get("type")
+    if kind == "text_delta":
+        emit(event="response.output_text.delta", data={"delta": delta["text"]})
+    elif kind in ("thinking_delta", "input_json_delta"):
+        # Report activity without passing hidden reasoning or partial tool arguments to the UI or logs.
+        key = "thinking" if kind == "thinking_delta" else "partial_json"
+        emit(event="response.generation.progress", data={"chars": len(delta.get(key, ""))})
+
+
+async def query(sdk, client, request, tools, items=None):
+    await client.query(prompt(items or request["items"]))
     text, usage, model = "", {}, None
+    tracker, message_id = Usage(), None
     async for event in client.receive_response():
         if isinstance(event, sdk.types.StreamEvent):
-            delta = event.event.get("delta") or {}
-            if delta.get("type") == "text_delta":
-                emit(event="response.output_text.delta", data={"delta": delta["text"]})
+            stream(event.event.get("delta") or {})
         elif isinstance(event, sdk.AssistantMessage):
             if event.error:
                 raise Problem(f"Claude Code returned {event.error}.")
             model = event.model
+            message_id = getattr(event, "message_id", None)
             usage = event.usage or usage
             for block in event.content:
                 if isinstance(block, sdk.TextBlock):
@@ -104,17 +174,17 @@ async def query(sdk, client, request, tools):
                     call = {"id": block.id, "type": "function", "function": {
                         "name": name, "arguments": json.dumps(block.input)}}
                     output = {"role": "assistant", "content": text, "tool_calls": [call]}
-                    emit(result={"output": output, "usage": usage, "model": model, "status": "completed"})
-                    request, resumed = await tools.handoff(request, output)
+                    response = tracker.response(output, model, usage, message_id)
+                    request, resumed = await tools.handoff(request, output, response)
                     if not resumed:
-                        return request
-                    text, usage = "", {}
+                        return request, None
+                    text = ""
         elif isinstance(event, sdk.ResultMessage):
             if event.is_error or not text:
                 raise Problem("Claude Code ended without an answer. Check the model and subscription in Claude Code.")
-            emit(result={"output": {"role": "assistant", "content": text}, "model": model,
-                         "usage": usage or event.usage, "status": "completed"})
-            return None
+            output = {"role": "assistant", "content": text}
+            emit(result=tracker.response(output, model, usage or event.usage or {}, message_id))
+            return request, output
     raise Problem("Claude Code stopped before completing the turn.")
 
 
@@ -133,14 +203,25 @@ async def run(request):
                 cli_path=cli, cwd=cwd, tools=[], setting_sources=[], strict_mcp_config=True, mcp_servers=servers,
                 allowed_tools=[f"mcp__freehand__{tool.name}" for tool in tools], system_prompt=request.get("prompt"),
                 model=request.get("model"), effort=request.get("effort"), include_partial_messages=True,
-                extra_args={"no-session-persistence": None})
+                env=({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request["max_output_tokens"])}
+                     if request.get("max_output_tokens") else {}), extra_args={"no-session-persistence": None})
             async with sdk.ClaudeSDKClient(options=options) as client:
                 info = await client.get_server_info()
                 subscription(info)
                 if request["operation"] == "models":
-                    emit(result=list(dict.fromkeys(m.get("resolvedModel") or m["value"] for m in info["models"])))
+                    emit(result=[{"slug": m.get("resolvedModel") or m["value"], "alias": m["value"],
+                                  "efforts": m.get("supportedEffortLevels")} for m in info["models"]])
                     return
-                request = await query(sdk, client, request, handoff)
+                items = None
+                while request:
+                    previous, output = await query(sdk, client, request, handoff, items)
+                    if output is None:
+                        request = previous  # Interrupted tool: rebuild from the edited transcript.
+                        break
+                    request = await read()
+                    items = suffix(previous, output, request)
+                    if not items or any(row.get("role") != "user" for row in items):
+                        break
 
 
 if __name__ == "__main__":

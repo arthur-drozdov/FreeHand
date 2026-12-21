@@ -253,7 +253,8 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
     if config.get("provider") == providers.CLAUDE_AGENT:
-        return ["low", "medium", "high", "xhigh", "max"]
+        from freehand.runtime import claude
+        return claude.efforts(name)
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -411,7 +412,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if name == providers.ANTHROPIC:
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
-                "(The anthropic provider requires an API key. Claude Agent is a separate experimental provider.)")
+                "(The anthropic provider requires an API key. Claude Agent is a separate provider.)")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     return ("Not signed in. One of these sets Freehand up:\n"

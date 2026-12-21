@@ -1717,6 +1717,8 @@ class ClaudeAgent(Chat):
             self.bridge = claude.Bridge()
         body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
+        if cfg.get("max_output_tokens"):
+            body["max_output_tokens"] = cfg["max_output_tokens"]
         agent.sending(body, "items")
         agent._last_transport = "claude-agent-sdk"
         agent._resp = self.bridge
