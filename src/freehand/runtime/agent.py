@@ -1146,6 +1146,8 @@ class Agent:
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        if self.provider.name == _providers.CLAUDE_AGENT:
+            return None, "claude-agent"
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")

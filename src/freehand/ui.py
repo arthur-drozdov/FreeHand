@@ -225,7 +225,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Claude Code")  # subscriptions, not per-token API billing
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -237,6 +237,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     except Exception:  # noqa: BLE001  a provider this version does not know
         own = ""
+    if provider == providers.CLAUDE_AGENT:
+        return "Claude Code"
     if provider == providers.COPILOT:
         return "GitHub Copilot"
     if base and own and base != own:
@@ -272,6 +274,8 @@ def plan_text(agent: Agent) -> str:
         key = key_text(env)
         return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
                 else "Anthropic API · no key: freehand login anthropic")
+    if provider == providers.CLAUDE_AGENT:
+        return "Claude Code subscription (experimental SDK provider)"
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -3197,6 +3201,9 @@ def warm_models(cfg: dict[str, Any]) -> None:
 
 def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     provider = str(cfg.get("provider") or "openai-responses")
+    if provider == providers.CLAUDE_AGENT:
+        from freehand.runtime import claude
+        return claude.models()
     if provider == providers.COPILOT:
         from freehand.runtime import copilot
         result = copilot.invoke("models")

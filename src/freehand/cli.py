@@ -380,6 +380,15 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name == providers.CLAUDE_AGENT:
+        from freehand.runtime import claude, copilot
+        try:
+            for model in claude.models():
+                print(model)
+            return 0
+        except copilot.CopilotError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -504,7 +513,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
-            if prov_name == providers.COPILOT:
+            if prov_name == providers.CLAUDE_AGENT:
+                from freehand.runtime import claude
+                listed = [{"slug": name} for name in claude.models()]
+            elif prov_name == providers.COPILOT:
                 from freehand.runtime import copilot
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
