@@ -1,8 +1,7 @@
 # Claude Agent
 
 This optional CLI provider uses the installed `claude` binary through the Claude Agent SDK. It is not the
-`anthropic` Messages API provider. Availability depends on your account and Anthropic's terms. This provider does
-not imply approval by Anthropic or that the results are comparable with Freehand's API benchmarks.
+`anthropic` Messages API provider. Results are not directly comparable with Freehand’s API benchmarks.
 
 Install Claude Code and the `claude-agent` extra. Sign in through Claude Code, not through Freehand:
 
