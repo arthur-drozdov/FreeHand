@@ -1772,8 +1772,9 @@ function showEvent(ev) {
         view.turnStart = Date.now();
         setState({ ...view.state, busy: true, stopping: false });
       }
-      if (!ev.queued) {                               // the one "Try again" sends, and only the newest failure has it
+      if (!ev.queued) {                               // the one "Try again"/"Restart prompt" sends
         view.asked = { n: ev.n, text: ev.text };
+        view.turnProgress = false;
         (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
         if (!view.replaying) setChanges(null);        // a new message: nothing has changed since it yet
       }
@@ -1860,6 +1861,7 @@ function showEvent(ev) {
       working("writing");
       break;
     case "assistant":
+      view.turnProgress = true;
       closeBlocks();
       endGroup();
       add(sayNode(ev.text, ev.cut ? "say cut" : "say"));
@@ -1877,6 +1879,7 @@ function showEvent(ev) {
       }
       break;
     case "tool_start":
+      view.turnProgress = true;
       view.callNodes = new Set();
       closeBlocks();
       view.tool = addTool(ev.name, ev.args);
@@ -1901,12 +1904,14 @@ function showEvent(ev) {
       }
       break;
     case "tool_end":
+      view.turnProgress = true;
       if (view.tool) endTool(view.tool, ev);
       view.tool = null;
       working("thinking");
       if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
       break;
     case "tool":
+      view.turnProgress = true;
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
@@ -2016,13 +2021,31 @@ function showEvent(ev) {
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
-        if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
-          const again = el("button", "link again", "Try again");
-          again.type = "button";
-          again.title = "Rewind the conversation to before your last message and send it again";
+        if (ev.status === "error" && view.asked) {
           const { n, text: asked } = view.asked;
-          again.addEventListener("click", () => tryAgain(n, asked));
-          receipt.append(again);
+          if (view.turnProgress) {
+            const cont = el("button", "link again", "Continue");
+            cont.type = "button";
+            cont.title = "Continue from the saved transcript without discarding prior work";
+            cont.addEventListener("click", () => continueTurn());
+            const restart = el("button", "link again restart", "Restart prompt");
+            restart.type = "button";
+            restart.title = "Rewind the conversation to before your last message and start it over";
+            restart.addEventListener("click", () => {
+              if (confirm("Rewind to before your last message and start over? "
+                          + "This discards the assistant turns and tool context from this run "
+                          + "(files on disk stay as they are).")) {
+                void tryAgain(n, asked);
+              }
+            });
+            receipt.append(cont, restart);
+          } else {
+            const again = el("button", "link again", "Try again");
+            again.type = "button";
+            again.title = "Rewind the conversation to before your last message and send it again";
+            again.addEventListener("click", () => tryAgain(n, asked));
+            receipt.append(again);
+          }
         }
       }
       if (ev.not_sent && ev.not_sent.length) {
@@ -2090,7 +2113,7 @@ function withLinks(node, text) {
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
     tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0 });
+    sent: [], asked: null, turnProgress: false, clock: 0 });
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
@@ -3858,7 +3881,7 @@ function clearSession(loading = false) {
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, waiting: [],
-                       userMessages: new Set(), sent: [], workDescription: "" });
+                       userMessages: new Set(), sent: [], asked: null, turnProgress: false, workDescription: "" });
   bringDraft();
   setWorking(false);
   closeDrawer();
@@ -5757,6 +5780,22 @@ function putBack(id) {
 
 // "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
 // message's images. Not sent, the words and images go to the input.
+const continueTurn = guard(async () => {
+  if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
+  const id = view.session, load = sessionLoad;
+  const current = () => view.session === id && sessionLoad === load;
+  const text = "Continue from where the last turn stopped after an error. "
+    + "Your prior context, tool outputs, and file changes are preserved.";
+  const sentState = view.state;
+  const res = await api(at("message"), { mode: "steer", text });
+  if (!current()) return;
+  if (res.state) setState(res.state);
+  if (res.result === "notice") { notice(res.note); return; }
+  view.turnStart = Date.now();
+  if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
+  loadOverview().catch(() => {});
+});
+
 const tryAgain = guard(async (n, text) => {
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
   const id = view.session, load = sessionLoad;

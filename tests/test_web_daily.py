@@ -358,3 +358,30 @@ def test_daily_round_trip_preserves_each_draft_and_attachment(client, chrome_pag
     assert not page.exceptions
     for sid in (first, second):
         assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+
+
+def test_midturn_error_offers_continue_without_rewind(daily):
+    # No progress yet: keep single "Try again" button.
+    daily.eval("show({type:'user', text:'Initial task', n:0}); "
+               "show({type:'turn_end', status:'error', summary:'failed immediately'})")
+    assert daily.eval("[...document.querySelectorAll('.receipt.err .again')].map(b => b.textContent)") == ["Try again"]
+
+    # After tool progress: show "Continue" and confirmed "Restart prompt"; Continue must not call /rewind.
+    daily.eval("window.calls = []; const origApi = api; "
+               "api = (path, body) => { if (path.endsWith('/message') || path.endsWith('/rewind')) "
+               "window.calls.push({path, body}); "
+               "return path.endsWith('/message') ? Promise.resolve({result:'started'}) : origApi(path, body); }; "
+               "window.confirm = () => false; "
+               "show({type:'user', text:'Long task', n:1}); "
+               "show({type:'tool_start', name:'bash', args:{command:'echo hi'}}); "
+               "show({type:'tool_end', name:'bash', output:'hi', ok:true, status:'exit 0'}); "
+               "show({type:'turn_end', status:'error', summary:'adapter failed'}); "
+               "show({type:'idle', state:{...view.state, busy:false, stopping:false}})")
+    assert daily.eval("[...document.querySelectorAll('.receipt.err .again')].map(b => b.textContent)") == [
+        "Continue", "Restart prompt"
+    ]
+    daily.eval("document.querySelector('.receipt.err .again.restart').click()")
+    assert daily.eval("window.calls.length") == 0
+    daily.eval("document.querySelector('.receipt.err .again:not(.restart)').click()")
+    daily.wait_for("window.calls.length === 1")
+    assert daily.eval("window.calls[0].path.endsWith('/message') && !window.calls.some(c => c.path.endsWith('/rewind'))")
