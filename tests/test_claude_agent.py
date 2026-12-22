@@ -183,3 +183,37 @@ def test_activity_forwards_counts_only(monkeypatch):
     worker.stream({"type": "thinking_delta", "thinking": "private"})
     worker.stream({"type": "input_json_delta", "partial_json": "partial"})
     assert events == [{"event": "response.generation.progress", "data": {"chars": 7}}] * 2
+
+
+def test_log_exception_omits_message_and_uses_private_mode(monkeypatch, isolated_home):
+    monkeypatch.setenv("FREEHAND_HOME", str(isolated_home))
+
+    class FakeProcessError(Exception):
+        exit_code = 137
+
+    try:
+        raise FakeProcessError("SECRET_PROMPT_CONTENT")
+    except FakeProcessError as exc:
+        worker.log_exception(exc)
+
+    log_path = isolated_home / "claude-bridge.log"
+    text = log_path.read_text(encoding="utf-8")
+    assert "FakeProcessError" in text and "exit_code=137" in text
+    assert "SECRET_PROMPT_CONTENT" not in text
+    assert (log_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_bridge_error_without_status_defaults_to_502(monkeypatch):
+    import subprocess
+    import sys
+    from freehand.runtime import copilot
+
+    script = 'import json,sys\nsys.stdin.readline()\nprint(json.dumps({"error":"adapter crashed"}),flush=True)\n'
+    bridge = copilot.Bridge()
+    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, {}))
+    monkeypatch.setattr(bridge, "module", "nonexistent")
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-u", "-c", script], **kw))
+    with pytest.raises(copilot.CopilotError) as err:
+        bridge.request("call", {})
+    assert err.value.status == 502 and "adapter crashed" in str(err.value)

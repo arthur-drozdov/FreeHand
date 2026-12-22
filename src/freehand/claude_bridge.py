@@ -4,13 +4,37 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import shutil
 import sys
 import tempfile
+import time
+import traceback
+from pathlib import Path
 
 
 class Problem(Exception):
-    pass
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def log_exception(exc):
+    """Record exception class, exit code and frame locations without request/prompt content."""
+    try:
+        home = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+        home.mkdir(parents=True, exist_ok=True)
+        frames = [f"{Path(f.filename).name}:{f.lineno} in {f.name}" for f in traceback.extract_tb(exc.__traceback__)[-8:]]
+        exit_code = getattr(exc, "exit_code", None)
+        entry = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}"
+                 + (f" exit_code={exit_code}" if exit_code is not None else "")
+                 + f" | {' -> '.join(frames)}\n")
+        log_path = home / "claude-bridge.log"
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except OSError:
+        pass
 
 
 def emit(**message):
@@ -128,7 +152,7 @@ class Handoff:
                     _, _, future = self.waiting.pop(index)
                     break
             else:
-                self.waiting.append(await asyncio.wait_for(self.pending.get(), 20))
+                self.waiting.append(await asyncio.wait_for(self.pending.get(), 60))
                 continue
             break
         emit(result=response)
@@ -160,7 +184,10 @@ async def query(sdk, client, request, tools, items=None):
             stream(event.event.get("delta") or {})
         elif isinstance(event, sdk.AssistantMessage):
             if event.error:
-                raise Problem(f"Claude Code returned {event.error}.")
+                err_name = str(event.error)
+                status = (429 if "rate_limit" in err_name else 503 if "overload" in err_name
+                          else 401 if "auth" in err_name else 502)
+                raise Problem(f"Claude Code returned {err_name}.", status=status)
             model = event.model
             message_id = getattr(event, "message_id", None)
             usage = event.usage or usage
@@ -203,6 +230,7 @@ async def run(request):
                 cli_path=cli, cwd=cwd, tools=[], setting_sources=[], strict_mcp_config=True, mcp_servers=servers,
                 allowed_tools=[f"mcp__freehand__{tool.name}" for tool in tools], system_prompt=request.get("prompt"),
                 model=request.get("model"), effort=request.get("effort"), include_partial_messages=True,
+                max_buffer_size=16 * 1024 * 1024,
                 env=({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request["max_output_tokens"])}
                      if request.get("max_output_tokens") else {}), extra_args={"no-session-persistence": None})
             async with sdk.ClaudeSDKClient(options=options) as client:
@@ -229,7 +257,13 @@ if __name__ == "__main__":
         try:
             asyncio.run(run(json.loads(line)))
         except Problem as exc:
-            emit(error=str(exc))
-        except Exception:
-            # SDK exceptions can include request content or process output.
-            emit(error="Claude Agent SDK failed. Check the CLI version, sign-in and model.")
+            emit(error=str(exc), status=exc.status)
+        except asyncio.TimeoutError as exc:
+            log_exception(exc)
+            emit(error="Claude Agent SDK timed out waiting for tool handoff; see ~/.freehand/claude-bridge.log.", status=504)
+        except Exception as exc:
+            # SDK exceptions can include request content or process output; log type & frames only.
+            log_exception(exc)
+            exit_code = getattr(exc, "exit_code", None)
+            detail = f"{type(exc).__name__}, exit {exit_code}" if exit_code is not None else type(exc).__name__
+            emit(error=f"Claude Agent SDK failed ({detail}); see ~/.freehand/claude-bridge.log.", status=502)

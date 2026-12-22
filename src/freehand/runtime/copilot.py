@@ -170,7 +170,7 @@ class Bridge:
                     if not isinstance(message, dict):
                         raise CopilotError(f"The {self.label} adapter sent an invalid response.")
                     if "error" in message:
-                        raise CopilotError(str(message["error"]), int(message.get("status") or 400))
+                        raise CopilotError(str(message["error"]), int(message.get("status") or 502))
                     if "result" in message:
                         self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
                         self.idle.daemon = True
