@@ -1736,7 +1736,8 @@ class ClaudeAgent(Chat):
             return result
         except copilot.CopilotError as exc:
             agent._check_cancel()
-            raise HTTPStatusError(exc.status, str(exc)) from None
+            retry_after = 2.0 if exc.status in (502, 503, 504) else None
+            raise HTTPStatusError(exc.status, str(exc), retry_after=retry_after) from None
         finally:
             agent._resp = None
 

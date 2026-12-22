@@ -217,3 +217,19 @@ def test_bridge_error_without_status_defaults_to_502(monkeypatch):
     with pytest.raises(copilot.CopilotError) as err:
         bridge.request("call", {})
     assert err.value.status == 502 and "adapter crashed" in str(err.value)
+
+
+def test_transient_bridge_errors_request_retry(monkeypatch):
+    from freehand.runtime import copilot
+
+    provider = providers.ClaudeAgent()
+    fake = NS(cfg={"model": "opus"}, prompt="p", items=[], tools=[], sending=lambda *a: None,
+              _on_stream=lambda *a: None, _check_cancel=lambda: None)
+    for status, expect_retry in [(502, True), (503, True), (504, True), (400, False), (401, False)]:
+        def fail(*args, _status=status, **kwargs):
+            raise copilot.CopilotError("boom", _status)
+        provider.bridge = NS(request=fail)
+        with pytest.raises(providers.HTTPStatusError) as err:
+            provider.send(fake, None, "claude-agent")
+        assert err.value.status == status
+        assert (err.value.retry_after is not None) is expect_retry

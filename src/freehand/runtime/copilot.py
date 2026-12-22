@@ -19,7 +19,7 @@ except ImportError:
     import osutil
     import pylaunch
 
-IDLE_SECONDS = 60
+IDLE_SECONDS = 600
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
 
 
