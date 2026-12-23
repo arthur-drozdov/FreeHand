@@ -126,11 +126,12 @@ def test_attachments_and_replay():
                           {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}])
 
     async def collect():
-        return [row async for row in worker.prompt([provider.note("history"), item])]
+        return [row async for row in worker.prompt([provider.note("history"), provider.note("more"), item])]
 
     blocks = asyncio.run(collect())[0]["message"]["content"]
+    assert len(blocks) == 3  # consecutive text history items coalesce into one text block before image content
     assert blocks[-1] == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
-    assert "history" in blocks[0]["text"] and blocks[-2]["text"] == "what color?"
+    assert "history" in blocks[0]["text"] and "more" in blocks[0]["text"] and blocks[-2]["text"] == "what color?"
     for url in ("https://example.invalid/image", "file:///tmp/private", "data:image/png;base64,!not-base64"):
         with pytest.raises(worker.Problem):
             worker.prompt([provider.user([{"type": "input_image", "image_url": url}])])

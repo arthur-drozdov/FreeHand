@@ -133,12 +133,19 @@ def prompt(items):
         if not isinstance(content, list):
             if len(items) == 1 and item["role"] == "user" and isinstance(content, str):
                 return content
-            parts.append({"type": "text", "text": json.dumps(item, ensure_ascii=False) + "\n"})
+            line = json.dumps(item, ensure_ascii=False) + "\n"
+            if parts and parts[-1]["type"] == "text":
+                parts[-1]["text"] += line
+            else:
+                parts.append({"type": "text", "text": line})
             continue
         if item.get("role") != "user":
             raise Problem("Only user messages can contain images.")
         if len(items) > 1:
-            parts.append({"type": "text", "text": "user:\n"})
+            if parts and parts[-1]["type"] == "text":
+                parts[-1]["text"] += "user:\n"
+            else:
+                parts.append({"type": "text", "text": "user:\n"})
         for part in content:
             if part.get("type") == "text":
                 parts.append({"type": "text", "text": part["text"]})
