@@ -13,7 +13,7 @@
     "Collapse queued message": "收起排队消息",
     "Waiting messages": "待发送消息", "Queued for after this turn": "排队中，当前轮结束后发送",
     "Waiting to be sent": "等待发送",
-    "Next step": "下一步", "After turn": "本轮后", "Send now": "立即发送",
+    "Queue": "排队", "Queued": "已排队", "Send now": "立即发送",
     "Timed out waiting for the current turn to stop.": "等待当前轮停止超时。",
     ["This running service cannot queue a separate turn. Your message has not been sent. "
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough."]:

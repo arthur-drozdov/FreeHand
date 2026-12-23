@@ -635,21 +635,21 @@ def test_opening_another_chat_while_a_send_waits_for_the_project_cancels_deliver
     assert page.eval("drafts[originalKey]") == "First message"
 
 
-def test_outbox_mode_toggle_switches_between_after_turn_and_next_step(page, queued_session):
+def test_outbox_mode_toggle_switches_between_queued_and_steer(page, queued_session):
     controller = queued_session
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
     page.eval(f"view.images=[{{name:'shot.png',data:'{png}',url:'data:image/png;base64,{png}'}}]")
     queue_text(page, "Switch my delivery mode")
-    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "After turn"
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "Queued"
     assert page.eval("view.waiting[0].dataset.mode") == "queue"
     ui.click(page, "#outbox .queue-mode")
     page.wait_for("view.waiting.length === 1 && view.waiting[0].dataset.mode === 'steer'")
-    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "Next step"
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "Queue"
     assert controller.state()["queued_messages"][0]["mode"] == "steer"
     assert len(controller.state()["queued_messages"][0]["images"]) == 1
     ui.click(page, "#outbox .queue-mode")
     page.wait_for("view.waiting.length === 1 && view.waiting[0].dataset.mode === 'queue'")
-    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "After turn"
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "Queued"
     assert controller.state()["queued_messages"][0]["mode"] == "queue"
     assert len(controller.state()["queued_messages"][0]["images"]) == 1
 

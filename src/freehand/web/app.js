@@ -4543,26 +4543,25 @@ function waitingNode(entry) {
   details.append(body);
   const canQueue = Boolean(view.overview?.message_modes?.includes("queue"));
   const actions = el("span", "queue-actions");
-  const modeBtn = el("button", "queue-mode" + (deferred ? " deferred" : ""), deferred ? "After turn" : "Next step");
-  modeBtn.type = "button";
-  modeBtn.disabled = !canQueue;
-  modeBtn.title = canQueue
-    ? (deferred ? "Queued for after this turn — click to switch to next step"
-      : "Waiting for the next step — click to queue for after this turn")
-    : how;
   const sendNow = el("button", "queue-action", "Send now");
   sendNow.type = "button";
   sendNow.title = "Stop the current turn and send this message now";
+  const modeBtn = canQueue ? el("button", "queue-action queue-mode" + (deferred ? " deferred" : ""),
+    deferred ? "Queued" : "Queue") : null;
+  if (modeBtn) {
+    modeBtn.type = "button";
+    modeBtn.title = deferred ? "Queued for after this turn — click to send sooner"
+      : "Queue for after this turn";
+  }
   const back = el("button", "link", "take back");
   back.type = "button";
   back.title = "Back into the input, before the model reads it";
   const setButtonsDisabled = (busy) => {
-    modeBtn.disabled = busy || !canQueue;
+    if (modeBtn) modeBtn.disabled = busy;
     sendNow.disabled = busy;
     back.disabled = busy;
   };
-  modeBtn.addEventListener("click", guard(async () => {
-    if (!canQueue) return;
+  modeBtn?.addEventListener("click", guard(async () => {
     setButtonsDisabled(true);
     try {
       const images = await readQueuedImages(sid, entry);
@@ -4643,7 +4642,7 @@ function waitingNode(entry) {
       restoreQueuedToDraft(sid, entry, message, images);
     } finally { setButtonsDisabled(false); }
   }));
-  actions.append(modeBtn, sendNow, back);
+  actions.append(sendNow, ...(modeBtn ? [modeBtn] : []), back);
   node.append(details, actions);
   return node;
 }
