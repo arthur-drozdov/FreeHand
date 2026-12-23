@@ -633,3 +633,66 @@ def test_opening_another_chat_while_a_send_waits_for_the_project_cancels_deliver
     assert page.eval("sent") == []
     assert page.eval("input.value") == "Other draft"
     assert page.eval("drafts[originalKey]") == "First message"
+
+
+def test_outbox_mode_toggle_switches_between_after_turn_and_next_step(page, queued_session):
+    controller = queued_session
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    page.eval(f"view.images=[{{name:'shot.png',data:'{png}',url:'data:image/png;base64,{png}'}}]")
+    queue_text(page, "Switch my delivery mode")
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "After turn"
+    assert page.eval("view.waiting[0].dataset.mode") == "queue"
+    ui.click(page, "#outbox .queue-mode")
+    page.wait_for("view.waiting.length === 1 && view.waiting[0].dataset.mode === 'steer'")
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "Next step"
+    assert controller.state()["queued_messages"][0]["mode"] == "steer"
+    assert len(controller.state()["queued_messages"][0]["images"]) == 1
+    ui.click(page, "#outbox .queue-mode")
+    page.wait_for("view.waiting.length === 1 && view.waiting[0].dataset.mode === 'queue'")
+    assert page.eval("document.querySelector('#outbox .queue-mode').textContent") == "After turn"
+    assert controller.state()["queued_messages"][0]["mode"] == "queue"
+    assert len(controller.state()["queued_messages"][0]["images"]) == 1
+
+
+def test_outbox_send_now_interrupts_busy_turn_and_sends_immediately(page, queued_session):
+    queue_text(page, "Urgent follow-up")
+    page.eval("window.origSendNowApi = api; window.sendNowCalls = []; "
+              "api = async (path, body) => { "
+              "  if (path.endsWith('/interrupt')) { "
+              "    sendNowCalls.push({path}); "
+              "    setTimeout(() => setState({...view.state, busy: false, stopping: false}), 20); "
+              "    return {ok: true}; "
+              "  } "
+              "  if (path.endsWith('/message')) { "
+              "    sendNowCalls.push({path, body}); "
+              "    return {result: 'started'}; "
+              "  } "
+              "  return origSendNowApi(path, body); "
+              "};")
+    try:
+        ui.click(page, "#outbox .queue-action")
+        page.wait_for("sendNowCalls.length === 2")
+        calls = page.eval("sendNowCalls")
+        assert calls[0]["path"].endswith("/interrupt")
+        assert calls[1]["path"].endswith("/message")
+        assert calls[1]["body"]["text"] == "Urgent follow-up"
+        assert calls[1]["body"]["mode"] == "steer"
+        assert page.eval("$('outbox').hidden && view.waiting.length === 0")
+    finally:
+        page.eval("api = origSendNowApi")
+
+
+def test_outbox_send_now_restores_draft_if_interrupt_fails(page, queued_session):
+    queue_text(page, "Keep me safe")
+    page.eval("window.origFailApi = api; "
+              "api = async (path, body) => { "
+              "  if (path.endsWith('/interrupt')) throw new Error('Interrupt failed'); "
+              "  return origFailApi(path, body); "
+              "};")
+    try:
+        ui.click(page, "#outbox .queue-action")
+        page.wait_for("input.value === 'Keep me safe'")
+        assert page.eval("$('outbox').hidden && view.waiting.length === 0")
+        assert "Interrupt failed" in page.eval("$('notice').textContent")
+    finally:
+        page.eval("api = origFailApi")

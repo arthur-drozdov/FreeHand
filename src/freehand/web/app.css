@@ -1798,7 +1798,19 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 #outbox details[open] .queue-preview { display: none; }
 #outbox .queue-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 #outbox .queue-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); padding-left: 18px; }
-#outbox .link { flex-shrink: 0; }
+#outbox .queue-actions { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; height: 20px; }
+#outbox .queue-mode { border: 1px solid var(--hair); background: var(--fill); color: var(--muted); border-radius: 999px;
+  padding: 0 7px; height: 18px; line-height: 16px; font-family: inherit; font-size: 11px; white-space: nowrap;
+  cursor: pointer; }
+#outbox .queue-mode:hover:not(:disabled) { color: var(--ink); border-color: color-mix(in srgb, var(--ink) 22%, transparent); }
+#outbox .queue-mode.deferred { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 32%, transparent);
+  background: color-mix(in srgb, var(--violet) 8%, transparent); }
+#outbox .queue-mode:disabled { cursor: default; opacity: .75; }
+#outbox .queue-action { border: 0; background: none; padding: 0; font: inherit; color: var(--muted); cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; flex-shrink: 0; }
+#outbox .queue-action:hover:not(:disabled) { color: var(--violet); }
+#outbox .queue-action:disabled, #outbox .link:disabled { opacity: .45; cursor: default; }
+#outbox .link { flex-shrink: 0; white-space: nowrap; }
 #outbox .pics img { height: 64px; }
 
 /* Connection explanations need a full line on a phone, not a narrow column beside a fixed-width input. */

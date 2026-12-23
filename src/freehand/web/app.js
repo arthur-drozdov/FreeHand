@@ -4458,14 +4458,66 @@ function removeWaiting(ev) {
   syncOutbox();
 }
 
+async function readQueuedImages(sid, entry) {
+  return Promise.all((entry.images || []).map(async (image) => {
+    if (image.data) return image;
+    const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`,
+                                 { headers: window.freehandAuthHeaders() });
+    if (!response.ok) throw new Error("This image could not be read back");
+    const blob = await response.blob();
+    const url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+    return { name: image.name, data: url.split(",")[1], url, size: blob.size };
+  }));
+}
+
+function restoreQueuedToDraft(sid, entry, message, images) {
+  if (view.session === sid) {
+    restoreUserMessage(entry.text);
+    view.images.push(...images);
+    drawThumbs();
+    keepDraft();
+    input.focus();
+  } else {
+    // A navigation during the request must return input to its own conversation, not discard it.
+    drafts[sid] = message.text + (drafts[sid] ? "\n\n" + drafts[sid] : "");
+    draftFiles[sid] = [...(draftFiles[sid] || []), ...message.files];
+    draftImages[sid] = [...(draftImages[sid] || []), ...images];
+    draftsTouched.add(sid);
+    saveDrafts();
+  }
+}
+
+function waitForIdle(sid, timeoutMs = 15000) {
+  if (view.session !== sid || !atWork(view.state)) return Promise.resolve(view.session === sid);
+  return new Promise((resolve, reject) => {
+    const done = (ok, err) => {
+      removeEventListener("freehand-state", check);
+      clearTimeout(timer);
+      if (err) reject(err); else resolve(ok);
+    };
+    const check = () => {
+      if (view.session !== sid) done(false);
+      else if (!atWork(view.state)) done(true);
+    };
+    const timer = setTimeout(() => done(false, new Error("Timed out waiting for the current turn to stop.")), timeoutMs);
+    addEventListener("freehand-state", check);
+  });
+}
+
 function waitingNode(entry) {
   const sid = view.session;
+  const deferred = entry.mode === "queue";
   const node = el("div", "note queued");
   node.dataset.text = entry.text;
   node.dataset.mode = entry.mode || "";
   if (entry.id) node.dataset.id = entry.id;
   const details = el("details"), summary = el("summary");
-  const how = entry.mode === "queue" ? "Queued for after this turn" : "Waiting to be sent";
+  const how = deferred ? "Queued for after this turn" : "Waiting to be sent";
   const message = splitMessageFiles(entry.text);
   const preview = message.text.split("\n")[0]
     || [...message.files, ...(entry.images || [])].map((file) => file.name).join(", ") || "Attached files";
@@ -4489,46 +4541,110 @@ function waitingNode(entry) {
     body.append(pics);
   }
   details.append(body);
+  const canQueue = Boolean(view.overview?.message_modes?.includes("queue"));
+  const actions = el("span", "queue-actions");
+  const modeBtn = el("button", "queue-mode" + (deferred ? " deferred" : ""), deferred ? "After turn" : "Next step");
+  modeBtn.type = "button";
+  modeBtn.disabled = !canQueue;
+  modeBtn.title = canQueue
+    ? (deferred ? "Queued for after this turn — click to switch to next step"
+      : "Waiting for the next step — click to queue for after this turn")
+    : how;
+  const sendNow = el("button", "queue-action", "Send now");
+  sendNow.type = "button";
+  sendNow.title = "Stop the current turn and send this message now";
   const back = el("button", "link", "take back");
   back.type = "button";
   back.title = "Back into the input, before the model reads it";
+  const setButtonsDisabled = (busy) => {
+    modeBtn.disabled = busy || !canQueue;
+    sendNow.disabled = busy;
+    back.disabled = busy;
+  };
+  modeBtn.addEventListener("click", guard(async () => {
+    if (!canQueue) return;
+    setButtonsDisabled(true);
+    try {
+      const images = await readQueuedImages(sid, entry);
+      const unqueued = await api(`/api/sessions/${sid}/unqueue`, { text: entry.text, queue_id: entry.id });
+      const nextMode = deferred ? "steer" : "queue";
+      try {
+        const body = { mode: nextMode, text: entry.text, images: images.map(({ name, data }) => ({ name, data })) };
+        const { result } = await api(`/api/sessions/${sid}/message`, body);
+        if (view.session === sid) {
+          if (result === "queued" && !Array.isArray(view.state?.queued_messages)) {
+            removeWaiting({ text: entry.text, queue_id: entry.id });
+            view.waiting.push(waitingNode({ text: entry.text, mode: nextMode, images }));
+            syncOutbox();
+          } else if (result !== "queued") {
+            view.turnStart = Date.now();
+            if (unqueued.state && view.state === unqueued.state) setState({ ...view.state, busy: true, stopping: false });
+          }
+        }
+      } catch (err) {
+        restoreQueuedToDraft(sid, entry, message, images);
+        throw err;
+      }
+    } finally { setButtonsDisabled(false); }
+  }));
+  sendNow.addEventListener("click", guard(async () => {
+    setButtonsDisabled(true);
+    try {
+      const images = await readQueuedImages(sid, entry);
+      const unqueued = await api(`/api/sessions/${sid}/unqueue`, { text: entry.text, queue_id: entry.id });
+      if (view.session === sid) {
+        if (unqueued.state) setState(unqueued.state); else removeWaiting({ text: entry.text, queue_id: entry.id });
+      }
+      try {
+        if (view.session === sid && view.state?.busy) {
+          if (!view.state.stopping) {
+            setStopping(true);
+            await api(`/api/sessions/${sid}/interrupt`, {});
+          }
+          const ready = await waitForIdle(sid);
+          if (!ready) { restoreQueuedToDraft(sid, entry, message, images); return; }
+        } else if (view.session !== sid) {
+          restoreQueuedToDraft(sid, entry, message, images);
+          return;
+        }
+        view.sentPics = images.length ? images.map((i) => i.url) : null;
+        const sentState = view.state;
+        const body = { mode: "steer", text: entry.text, images: images.map(({ name, data }) => ({ name, data })) };
+        const { result } = await api(`/api/sessions/${sid}/message`, body);
+        if (view.session !== sid) return;
+        if (result === "queued") {
+          view.sentPics = null;
+          if (!Array.isArray(view.state?.queued_messages)) {
+            view.waiting.push(waitingNode({ text: entry.text, mode: "steer", images }));
+            syncOutbox();
+          }
+        } else {
+          view.turnStart = Date.now();
+          if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
+          loadOverview().catch(() => {});
+          view.relist = true;
+        }
+      } catch (err) {
+        view.sentPics = null;
+        restoreQueuedToDraft(sid, entry, message, images);
+        throw err;
+      }
+    } finally { setButtonsDisabled(false); }
+  }));
   back.addEventListener("click", guard(async () => {
-    back.disabled = true;
+    setButtonsDisabled(true);
     try {
       // Read attachments before withdrawing: a failed read must leave the message safely in the queue.
-      const images = await Promise.all((entry.images || []).map(async (image) => {
-        if (image.data) return image;
-        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`,
-                                     { headers: window.freehandAuthHeaders() });
-        if (!response.ok) throw new Error("This image could not be read back");
-        const blob = await response.blob();
-        const url = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-        return { name: image.name, data: url.split(",")[1], url, size: blob.size };
-      }));
+      const images = await readQueuedImages(sid, entry);
       const result = await api(`/api/sessions/${sid}/unqueue`, { text: entry.text, queue_id: entry.id });
       if (view.session === sid) {
         if (result.state) setState(result.state); else removeWaiting({ text: entry.text, queue_id: entry.id });
-        restoreUserMessage(entry.text);
-        view.images.push(...images);
-        drawThumbs();
-        keepDraft();
-        input.focus();
-      } else {
-        // A navigation during the request must return input to its own conversation, not discard it.
-        drafts[sid] = message.text + (drafts[sid] ? "\n\n" + drafts[sid] : "");
-        draftFiles[sid] = [...(draftFiles[sid] || []), ...message.files];
-        draftImages[sid] = [...(draftImages[sid] || []), ...images];
-        draftsTouched.add(sid);
-        saveDrafts();
       }
-    } finally { back.disabled = false; }
+      restoreQueuedToDraft(sid, entry, message, images);
+    } finally { setButtonsDisabled(false); }
   }));
-  node.append(details, back);
+  actions.append(modeBtn, sendNow, back);
+  node.append(details, actions);
   return node;
 }
 
@@ -4537,7 +4653,9 @@ function syncWaiting(state) {
   const entries = state?.queued_messages || (state?.queued || []).map((text) => ({ text }));
   const previous = [...view.waiting];
   view.waiting = entries.map((entry) => {
-    const i = previous.findIndex((n) => entry.id ? n.dataset.id === entry.id : n.dataset.text === entry.text);
+    const mode = entry.mode || "";
+    const i = previous.findIndex((n) => (entry.id ? n.dataset.id === entry.id : n.dataset.text === entry.text)
+      && n.dataset.mode === mode);
     return i < 0 ? waitingNode(entry) : previous.splice(i, 1)[0];
   });
   syncOutbox();
