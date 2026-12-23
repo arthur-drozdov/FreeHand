@@ -50,9 +50,23 @@ def test_matching_prefix_only():
     rows = start["items"] + [output, result]
     following = {**start, "items": rows + [{"role": "user", "content": "[harness] turn 1"}]}
     assert worker.continuation(start, output, following) == "fresh\n[harness] turn 1"
+    # Mid-turn steer user message stays warm and is clearly separated from tool stdout.
+    steered = {**start, "items": rows + [{"role": "user", "content": "use opus"}]}
+    assert worker.continuation(start, output, steered) == "fresh\n[user message]\nuse opus"
+    # Mid-turn image appended via transcript.json (inserted before output by load_transcript_if_edited) stays warm.
+    img_user = {"role": "user", "content": [
+        {"type": "text", "text": "[added by the agent] shot.jpg"},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aGVsbG8="}},
+    ]}
+    with_img = {**start, "items": start["items"] + [img_user, output, result,
+                                                    {"role": "user", "content": "[harness] loaded"}]}
+    blocks = worker.continuation(start, output, with_img)
+    assert isinstance(blocks, list)
+    assert blocks[0] == {"type": "text", "text": "fresh"}
+    assert {"type": "image", "data": "aGVsbG8=", "mimeType": "image/jpeg"} in blocks
     for change in ({"model": "sonnet"}, {"effort": "low"}, {"prompt": "new"}, {"tools": []},
                    {"items": [{"role": "user", "content": "edited"}, output, result]},
-                   {"items": rows + [{"role": "user", "content": "interrupt"}]},
+                   {"items": rows + [{"role": "assistant", "content": "spliced"}]},
                    {"items": rows[:-1] + [{**result, "tool_call_id": "B"}]}):
         assert worker.continuation(start, output, {**following, **change}) is None
 
@@ -233,3 +247,118 @@ def test_transient_bridge_errors_request_retry(monkeypatch):
             provider.send(fake, None, "claude-agent")
         assert err.value.status == status
         assert (err.value.retry_after is not None) is expect_retry
+
+
+def test_interrupted_suffix_and_warm_query_interrupt(monkeypatch):
+    prev = {"operation": "call", "model": "opus", "items": [{"role": "user", "content": "q"}]}
+    nxt = {**prev, "items": prev["items"] + [
+        {"role": "assistant", "content": "partial"},
+        {"role": "user", "content": "[harness] interrupted"},
+        {"role": "user", "content": "continue"},
+    ]}
+    assert worker.interrupted_suffix(prev, nxt) == nxt["items"][2:]
+    assert worker.interrupted_suffix(prev, {**nxt, "model": "sonnet"}) == []
+    assert worker.interrupted_suffix(prev, {**prev, "items": [{"role": "user", "content": "edited"}]}) == []
+
+    class Done:
+        is_error = True
+
+    sdk = NS(types=NS(StreamEvent=type("StreamEvent", (), {})),
+             AssistantMessage=type("AssistantMessage", (), {}),
+             ResultMessage=Done, TextBlock=type("TextBlock", (), {}), ToolUseBlock=type("ToolUseBlock", (), {}))
+    control = worker._Control()
+    events = []
+    client_interrupted = []
+
+    class Client:
+        async def query(self, msg):
+            pass
+
+        async def interrupt(self):
+            client_interrupted.append(True)
+
+        async def receive_response(self):
+            control.trigger()
+            await asyncio.sleep(0)
+            yield Done()
+
+    monkeypatch.setattr(worker, "emit", lambda **data: events.append(data))
+    req, out = asyncio.run(worker.query(sdk, Client(), prev, worker.Handoff(), control=control))
+    assert out is worker.INTERRUPTED and req == prev
+    assert client_interrupted == [True] and events == [{"interrupted": True}]
+
+
+def test_bridge_warm_interrupt_keeps_subprocess_alive(monkeypatch):
+    import subprocess
+    import sys
+
+    script = (
+        'import json,os,sys\n'
+        'while line := sys.stdin.readline():\n'
+        '    msg = json.loads(line)\n'
+        '    if msg["operation"] == "call" and msg.get("wait"):\n'
+        '        nxt = json.loads(sys.stdin.readline())\n'
+        '        if nxt["operation"] == "interrupt":\n'
+        '            print(json.dumps({"interrupted": True}), flush=True)\n'
+        '    elif msg["operation"] == "call" and msg.get("fail_interrupt"):\n'
+        '        nxt = json.loads(sys.stdin.readline())\n'
+        '        if nxt["operation"] == "interrupt":\n'
+        '            print(json.dumps({"error": "cannot interrupt", "status": 499}), flush=True)\n'
+        '    elif msg["operation"] == "call":\n'
+        '        print(json.dumps({"result": {"pid": os.getpid()}}), flush=True)\n'
+    )
+    bridge = claude.Bridge()
+    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, {}))
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-u", "-c", script], **kw))
+
+    class FakeCancel(BaseException):
+        pass
+
+    try:
+        first = bridge.request("call", {})
+        pid1 = first["pid"]
+        ticks = [0]
+
+        def cancel_after_one():
+            ticks[0] += 1
+            if ticks[0] >= 2:
+                raise FakeCancel()
+
+        with pytest.raises(FakeCancel):
+            bridge.request("call", {"wait": True}, check=cancel_after_one)
+        assert bridge.process is not None and bridge.process.poll() is None
+        second = bridge.request("call", {})
+        assert second["pid"] == pid1
+
+        # If the bridge reports an error instead of acking the interrupt, fall back to closing cleanly.
+        ticks[0] = 0
+        with pytest.raises(FakeCancel):
+            bridge.request("call", {"fail_interrupt": True}, check=cancel_after_one)
+        assert bridge.process is None
+    finally:
+        bridge.close()
+
+
+def test_queued_call_interrupted_before_read_is_dropped(monkeypatch):
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda **data: events.append(data))
+
+    async def exercise():
+        worker._inbox = asyncio.Queue()
+        worker._control = worker._Control()
+        try:
+            worker._control.received += 1
+            worker._inbox.put_nowait((1, {"operation": "call", "id": "stale"}))
+            worker._control.trigger()
+            worker._control.received += 1
+            worker._inbox.put_nowait((2, {"operation": "call", "id": "fresh"}))
+            msg = await worker.read()
+            assert msg == {"operation": "call", "id": "fresh"}
+            assert worker._control.active_id == 2
+        finally:
+            worker._inbox = None
+            worker._control = None
+
+    asyncio.run(exercise())
+    assert events == [{"interrupted": True}]

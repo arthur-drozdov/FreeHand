@@ -76,6 +76,7 @@ class Bridge:
     module = "freehand.copilot_bridge"
     label = "Copilot"
     install = INSTALL
+    supports_interrupt = False
 
     def __init__(self) -> None:
         self.process: Any = None
@@ -147,6 +148,8 @@ class Bridge:
             try:
                 proc, events = self.process, self.events
                 payload = json.dumps({"operation": operation, **(data or {})}) + "\n"
+                write_done = threading.Event()
+                cancelled = False
 
                 def write() -> None:
                     try:
@@ -154,12 +157,18 @@ class Bridge:
                         proc.stdin.flush()
                     except (OSError, ValueError):
                         events.put({"error": f"Could not send the request to the {self.label} adapter."})
+                    finally:
+                        write_done.set()
                 # Large editable transcripts must remain cancellable while the SDK is starting or busy.
                 threading.Thread(target=write, name=f"freehand-{self.label.lower()}-write", daemon=True).start()
                 deadline = time.monotonic() + timeout
                 while True:
                     if check:
-                        check()
+                        try:
+                            check()
+                        except BaseException:
+                            cancelled = True
+                            raise
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise CopilotError(f"{self.label} timed out; retry or check your connection.", 408)
@@ -181,8 +190,39 @@ class Bridge:
                     if notify:
                         notify(message)
             except BaseException:
+                if cancelled and operation == "call" and self.supports_interrupt and self._interrupt(write_done):
+                    self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
+                    self.idle.daemon = True
+                    self.idle.start()
+                    raise
                 self.close()
                 raise
+
+    def _interrupt(self, write_done: threading.Event) -> bool:
+        proc, events = self.process, self.events
+        if proc is None or proc.poll() is not None or not write_done.wait(timeout=1.5):
+            return False
+        try:
+            proc.stdin.write(json.dumps({"operation": "interrupt"}) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        deadline = time.monotonic() + 5.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                msg = events.get(timeout=min(remaining, 0.1))
+            except queue.Empty:
+                if proc.poll() is not None:
+                    return False
+                continue
+            if isinstance(msg, dict):
+                if msg.get("interrupted"):
+                    return True
+                if "error" in msg:
+                    return False
 
     def _idle_close(self) -> None:
         if self.lock.acquire(blocking=False):

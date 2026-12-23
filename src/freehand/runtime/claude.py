@@ -34,6 +34,7 @@ class Bridge(copilot.Bridge):
     module = "freehand.claude_bridge"
     label = "Claude Agent"
     install = INSTALL
+    supports_interrupt = True
 
     def account_identity(self) -> None:
         return None  # No Freehand credential or login cache to watch.
