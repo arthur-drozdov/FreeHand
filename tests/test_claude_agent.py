@@ -200,6 +200,48 @@ def test_activity_forwards_counts_only(monkeypatch):
     assert events == [{"event": "response.generation.progress", "data": {"chars": 7}}] * 2
 
 
+def test_stream_block_start_emits_phase_status(monkeypatch):
+    class Stream(NS):
+        pass
+
+    class Done(NS):
+        is_error = False
+
+    class Assistant(NS):
+        error = None
+        model = "opus"
+        usage = {"input_tokens": 1}
+
+    class Text(NS):
+        text = "ok"
+
+    sdk = NS(types=NS(StreamEvent=Stream), AssistantMessage=Assistant,
+             ToolUseBlock=type("Tool", (), {}), TextBlock=Text, ResultMessage=Done)
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda **ev: events.append(ev))
+
+    class Client:
+        async def query(self, msg):
+            pass
+
+        async def receive_response(self):
+            yield Stream(event={"type": "content_block_start", "content_block": {"type": "thinking"}})
+            yield Stream(event={"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "abc"}})
+            yield Stream(event={"type": "content_block_start", "content_block": {"type": "tool_use", "name": "mcp__freehand__bash"}})
+            yield Stream(event={"type": "content_block_start", "content_block": {"type": "text"}})
+            yield Assistant(content=[Text()])
+            yield Done()
+
+    asyncio.run(worker.query(sdk, Client(), {"items": [{"role": "user", "content": "hi"}], "tools": []}, worker.Handoff()))
+    status_events = [e for e in events if e.get("event") == "response.status"]
+    assert status_events == [
+        {"event": "response.status", "data": {"phase": "thinking"}},
+        {"event": "response.status", "data": {"phase": "tool_args", "tool": "bash"}},
+        {"event": "response.status", "data": {"phase": "writing"}},
+    ]
+    assert {"event": "response.generation.progress", "data": {"chars": 3}} in events
+
+
 def test_log_exception_omits_message_and_uses_private_mode(monkeypatch, isolated_home):
     monkeypatch.setenv("FREEHAND_HOME", str(isolated_home))
 

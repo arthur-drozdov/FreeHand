@@ -358,7 +358,18 @@ async def query(sdk, client, request, tools, items=None, control=None):
                     break
                 continue
             if isinstance(event, sdk.types.StreamEvent):
-                stream(event.event.get("delta") or {})
+                ev = event.event or {}
+                if ev.get("type") == "content_block_start":
+                    cb = ev.get("content_block") or {}
+                    btype = cb.get("type")
+                    if btype == "thinking":
+                        emit(event="response.status", data={"phase": "thinking"})
+                    elif btype == "tool_use":
+                        tname = str(cb.get("name") or "").removeprefix("mcp__freehand__")
+                        emit(event="response.status", data={"phase": "tool_args", "tool": tname})
+                    elif btype == "text":
+                        emit(event="response.status", data={"phase": "writing"})
+                stream(ev.get("delta") or {})
             elif isinstance(event, sdk.AssistantMessage):
                 if event.error:
                     err_name = str(event.error)
