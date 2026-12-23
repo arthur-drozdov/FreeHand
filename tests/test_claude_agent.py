@@ -50,9 +50,13 @@ def test_matching_prefix_only():
     rows = start["items"] + [output, result]
     following = {**start, "items": rows + [{"role": "user", "content": "[harness] turn 1"}]}
     assert worker.continuation(start, output, following) == "fresh\n[harness] turn 1"
-    # Mid-turn steer user message stays warm and is clearly separated from tool stdout.
-    steered = {**start, "items": rows + [{"role": "user", "content": "use opus"}]}
-    assert worker.continuation(start, output, steered) == "fresh\n[user message]\nuse opus"
+    # Mid-turn steer user message is split out of the tool result so it is sent via client.query() as a real user turn.
+    steered = {**start, "items": rows + [{"role": "user", "content": "use opus"},
+                                         {"role": "user", "content": "[harness] turn 1"}]}
+    assert worker.continuation(start, output, steered) is None
+    tool_out, user_msgs = worker.continuation_parts(start, output, steered)
+    assert tool_out == "fresh\n[harness] turn 1"
+    assert user_msgs == [{"role": "user", "content": "use opus"}]
     # Mid-turn image appended via transcript.json (inserted before output by load_transcript_if_edited) stays warm.
     img_user = {"role": "user", "content": [
         {"type": "text", "text": "[added by the agent] shot.jpg"},
@@ -118,6 +122,62 @@ def test_handoff(monkeypatch):
     monkeypatch.setattr(worker, "read", read)
     asyncio.run(worker.query(sdk, Client(), request, tools))
     assert len(events) == 2 and events[-1]["result"]["output"]["content"] == "answer"
+
+
+def test_midturn_steer_delivered_via_client_query_before_tool_result(monkeypatch):
+    class Assistant(NS):
+        error = None
+        model = "opus"
+        usage = {"input_tokens": 10}
+
+    class Tool(NS):
+        name = "mcp__freehand__bash"
+        id = "tool"
+        input = {"command": "echo hi"}
+
+    class Text(NS):
+        text = "got your user message"
+
+    class Done(NS):
+        is_error = False
+
+    events, order = [], []
+    sdk = NS(AssistantMessage=Assistant, ToolUseBlock=Tool, TextBlock=Text, ResultMessage=Done,
+             types=NS(StreamEvent=type("Stream", (), {})), SdkMcpTool=lambda *args: args[-1])
+    request = {"items": [{"role": "user", "content": "start"}], "tools": agent.tool_specs()}
+
+    async def read():
+        result = events[-1]["result"]
+        call = result["output"]["tool_calls"][0]
+        reply = providers.ClaudeAgent().tool_result(call["id"], "hi")
+        return {**request, "items": request["items"] + [
+            result["output"], reply,
+            {"role": "user", "content": "please also do X"},
+            {"role": "user", "content": "[harness] turn 2"},
+        ]}
+
+    class Client:
+        async def query(self, message):
+            order.append(("query", message))
+
+        async def receive_response(self):
+            pending = asyncio.create_task(callback(Tool.input))
+            yield Assistant(content=[Tool()])
+            tool_resp = await pending
+            order.append(("tool_result", tool_resp["content"][0]["text"]))
+            yield Assistant(content=[Text()])
+            yield Done()
+
+    tools = worker.Handoff()
+    callback = tools.tool(sdk, request["tools"][0])
+    monkeypatch.setattr(worker, "emit", lambda **data: events.append(data))
+    monkeypatch.setattr(worker, "read", read)
+    asyncio.run(worker.query(sdk, Client(), request, tools))
+    assert order == [
+        ("query", "start"),
+        ("query", "please also do X"),
+        ("tool_result", "hi\n[harness] turn 2"),
+    ]
 
 
 def test_attachments_and_replay():

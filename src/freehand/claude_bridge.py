@@ -185,20 +185,20 @@ def interrupted_suffix(previous, following):
     return extra
 
 
+def _is_harness_note(row):
+    content = row.get("content")
+    return row.get("role") == "user" and isinstance(content, str) and content.startswith("[harness]")
+
+
 def _tool_blocks(rows):
-    """Convert tool output plus appended user/image/harness rows into MCP content blocks (or plain str)."""
+    """Convert tool output plus agent-viewed images and harness notes into MCP content blocks (or plain str)."""
     blocks = []
     has_image = False
-    for i, row in enumerate(rows):
+    for row in rows:
         content = row.get("content")
-        is_user_msg = (i > 0 and row.get("role") == "user"
-                       and not (isinstance(content, str) and content.startswith("[harness]")))
         if isinstance(content, str):
-            text = f"[user message]\n{content}" if is_user_msg else content
-            blocks.append({"type": "text", "text": text})
+            blocks.append({"type": "text", "text": content})
         elif isinstance(content, list):
-            if is_user_msg:
-                blocks.append({"type": "text", "text": "[user message]"})
             for part in content:
                 if part.get("type") == "text":
                     blocks.append({"type": "text", "text": part["text"]})
@@ -213,8 +213,13 @@ def _tool_blocks(rows):
     return blocks
 
 
-def continuation(request, output, following):
-    """Reuse the live ClaudeSDKClient when only the tool result and appended user/image/harness items were added."""
+def continuation_parts(request, output, following):
+    """Split a matching mid-turn follow-up into (mcp_tool_result, human_user_messages).
+
+    Human mid-turn messages must never be embedded inside the tool result, or the model will rightly treat
+    them as untrusted command output (prompt injection). Instead they are delivered via client.query() as
+    real role="user" messages right before the MCP tool result resolves.
+    """
     keys = ("operation", "model", "tools", "prompt", "effort", "max_output_tokens")
     if not following or any(request.get(k) != following.get(k) for k in keys):
         return None
@@ -234,7 +239,21 @@ def continuation(request, output, following):
         return None
     if any(row.get("role") != "user" for row in tail[1:]):
         return None
-    return _tool_blocks([tail[0], *added_before, *tail[1:]])
+    harness_notes = [row for row in tail[1:] if _is_harness_note(row)]
+    user_msgs = [row for row in tail[1:] if not _is_harness_note(row)]
+    tool_result = _tool_blocks([tail[0], *added_before, *harness_notes])
+    if tool_result is None:
+        return None
+    return tool_result, user_msgs
+
+
+def continuation(request, output, following):
+    """Reuse the live ClaudeSDKClient when only the tool result, viewed images, or harness notes were added."""
+    parts = continuation_parts(request, output, following)
+    if parts is None:
+        return None
+    tool_result, user_msgs = parts
+    return tool_result if not user_msgs else None
 
 
 class Usage:
@@ -282,7 +301,7 @@ class Handoff:
             if not future.done():
                 future.set_result("[interrupted by the user]")
 
-    async def handoff(self, request, output, response, control=None):
+    async def handoff(self, request, output, response, client=None, control=None):
         call = output["tool_calls"][0]["function"]
         expected = (call["name"], json.loads(call["arguments"]))
         while True:
@@ -320,12 +339,22 @@ class Handoff:
         finally:
             if control is not None:
                 control.in_handoff = False
-        result = continuation(request, output, following)
-        if result is not None:
-            future.set_result(result)
-        else:
+        parts = continuation_parts(request, output, following)
+        if parts is None:
             future.cancel()
-        return following, result is not None
+            return following, False
+        result, user_msgs = parts
+        if user_msgs:
+            if client is None:
+                future.cancel()
+                return following, False
+            # Deliver mid-turn human messages as authentic role="user" messages on stdin before the MCP
+            # tool result resolves so Claude Code queues them with user trust rather than tool output trust.
+            prepared = [prompt([msg]) for msg in user_msgs]
+            for payload in prepared:
+                await client.query(payload)
+        future.set_result(result)
+        return following, True
 
 
 def stream(delta):
@@ -390,7 +419,7 @@ async def query(sdk, client, request, tools, items=None, control=None):
                             "name": name, "arguments": json.dumps(block.input)}}
                         output = {"role": "assistant", "content": text, "tool_calls": [call]}
                         response = tracker.response(output, model, usage, message_id)
-                        request, resumed = await tools.handoff(request, output, response, control=control)
+                        request, resumed = await tools.handoff(request, output, response, client=client, control=control)
                         if control and control.interrupted.is_set():
                             break
                         if not resumed:
