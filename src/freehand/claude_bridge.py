@@ -396,6 +396,21 @@ def stream(delta):
         emit(event="response.generation.progress", data={"chars": len(delta.get(key, ""))})
 
 
+def checked_tool_name(block, specs):
+    # The SDK validates inputs before dispatch. A rejected call will never reach our MCP callback.
+    import jsonschema
+
+    name = block.name.removeprefix("mcp__freehand__")
+    spec = next((s for s in specs if s["name"] == name), None)
+    if block.name == name or spec is None:
+        raise Problem("Claude requested an unavailable tool.")
+    try:
+        jsonschema.validate(instance=block.input, schema=spec["parameters"])
+    except jsonschema.ValidationError:
+        raise Problem(f"Claude supplied invalid arguments for {name}. Nothing was run for this call.") from None
+    return name
+
+
 async def query(sdk, client, request, tools, items=None, control=None):
     if control is not None:
         control.client = client
@@ -441,9 +456,7 @@ async def query(sdk, client, request, tools, items=None, control=None):
                     if isinstance(block, sdk.TextBlock):
                         text += block.text
                     elif isinstance(block, sdk.ToolUseBlock):
-                        name = block.name.removeprefix("mcp__freehand__")
-                        if block.name == name or name not in [spec["name"] for spec in request["tools"]]:
-                            raise Problem("Claude requested an unavailable tool.")
+                        name = checked_tool_name(block, request["tools"])
                         call = {"id": block.id, "type": "function", "function": {
                             "name": name, "arguments": json.dumps(block.input)}}
                         output = {"role": "assistant", "content": text, "tool_calls": [call]}
@@ -455,6 +468,10 @@ async def query(sdk, client, request, tools, items=None, control=None):
                             return request, None
                         text = ""
             elif isinstance(event, sdk.ResultMessage):
+                # Some requests fail without an AssistantMessage. Do not forward raw CLI errors or prompts.
+                status = getattr(event, "api_error_status", None)
+                if event.is_error and isinstance(status, int) and 400 <= status < 600:
+                    raise Problem(f"Claude Code request failed (HTTP {status}).", status=status)
                 if event.is_error or not text:
                     raise Problem("Claude Code ended without an answer. Check the model and subscription in Claude Code.")
                 output = {"role": "assistant", "content": text}

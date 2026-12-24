@@ -84,7 +84,42 @@ async def sdk_tool(tools, callback, block):
     return await callback(block.input)
 
 
-def test_handoff(monkeypatch):
+@pytest.fixture
+def tool_schema(monkeypatch):
+    # The optional SDK supplies jsonschema. Keep the default offline suite SDK-free.
+    class ValidationError(Exception):
+        pass
+
+    def validate(instance, schema):
+        if set(instance) - schema["properties"].keys() and not schema["additionalProperties"]:
+            raise ValidationError(str(instance))
+
+    monkeypatch.setitem(sys.modules, "jsonschema", NS(validate=validate, ValidationError=ValidationError))
+
+
+def test_invalid_tool_input_fails_before_handoff(monkeypatch, tool_schema):
+    class Tool:
+        name = "mcp__freehand__bash"
+        id = "bad"
+        input = {"command": "echo private command", "description": "unsupported in headless mode"}
+
+    class Client:
+        async def query(self, message):
+            pass
+
+        async def receive_response(self):
+            yield NS(error=None, model="opus", usage={}, content=[Tool()])
+
+    sdk = NS(AssistantMessage=NS, ToolUseBlock=Tool, TextBlock=str, types=NS(StreamEvent=dict))
+    request = {"items": [{"role": "user", "content": "demo"}], "tools": agent.tool_specs(interactive=False)}
+    tools = worker.Handoff()
+    monkeypatch.setattr(tools, "handoff", lambda *a, **kw: pytest.fail("MCP will not deliver this callback"))
+    with pytest.raises(worker.Problem, match="invalid arguments for bash") as caught:
+        asyncio.run(worker.query(sdk, Client(), request, tools))
+    assert caught.value.status == 400 and "private command" not in str(caught.value)
+
+
+def test_handoff(monkeypatch, tool_schema):
     class Assistant(NS):
         error = None
         model = "opus"
@@ -104,7 +139,7 @@ def test_handoff(monkeypatch):
     events = []
     sdk = NS(AssistantMessage=Assistant, ToolUseBlock=Tool, TextBlock=Text, ResultMessage=Done,
              types=NS(StreamEvent=type("Stream", (), {})), SdkMcpTool=lambda *args: args[-1])
-    request = {"items": [{"role": "user", "content": "question"}], "tools": agent.tool_specs()}
+    request = {"items": [{"role": "user", "content": "question"}], "tools": agent.tool_specs(interactive=False)}
 
     async def read():
         result = events[-1]["result"]
@@ -133,7 +168,7 @@ def test_handoff(monkeypatch):
     assert len(events) == 2 and events[-1]["result"]["output"]["content"] == "answer"
 
 
-def test_midturn_steer_delivered_via_client_query_before_tool_result(monkeypatch):
+def test_midturn_steer_delivered_via_client_query_before_tool_result(monkeypatch, tool_schema):
     class Assistant(NS):
         error = None
         model = "opus"
@@ -153,7 +188,7 @@ def test_midturn_steer_delivered_via_client_query_before_tool_result(monkeypatch
     events, order = [], []
     sdk = NS(AssistantMessage=Assistant, ToolUseBlock=Tool, TextBlock=Text, ResultMessage=Done,
              types=NS(StreamEvent=type("Stream", (), {})), SdkMcpTool=lambda *args: args[-1])
-    request = {"items": [{"role": "user", "content": "start"}], "tools": agent.tool_specs()}
+    request = {"items": [{"role": "user", "content": "start"}], "tools": agent.tool_specs(interactive=False)}
 
     async def read():
         result = events[-1]["result"]
@@ -337,7 +372,7 @@ def test_provider_bridge_defaults(monkeypatch, bridge_cls, status, seconds):
         'sys.stdin.readline()\nprint(json.dumps({"error":"adapter crashed"}),flush=True)\n'
     )
     bridge = bridge_cls()
-    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, {}))
+    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, os.environ.copy()))
     monkeypatch.setattr(bridge, "module", "nonexistent")
     real_popen = subprocess.Popen
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-u", "-c", script], **kw))
@@ -365,8 +400,16 @@ def claude_session(root):
     ("billing_error", 402, 1), ("invalid_request", 400, 1), ("authentication_failed", 401, 1),
     ("rate_limit", 429, 1), ("server_error", 502, 5), ("overloaded", 503, 5),
 ])
-def test_sdk_errors_use_one_retry_budget(isolated_home, error, status, attempts):
-    sdk = NS(AssistantMessage=NS, types=NS(StreamEvent=type("Stream", (), {})))
+@pytest.mark.parametrize("result_only", [False, True])
+def test_sdk_errors_use_one_retry_budget(isolated_home, error, status, attempts, result_only):
+    class Assistant(NS):
+        pass
+
+    class Result(NS):
+        is_error = True
+        errors = ["private request details"]
+
+    sdk = NS(AssistantMessage=Assistant, ResultMessage=Result, types=NS(StreamEvent=dict))
     calls, waits = [], []
 
     class Client:
@@ -374,7 +417,7 @@ def test_sdk_errors_use_one_retry_budget(isolated_home, error, status, attempts)
             calls.append(message)
 
         async def receive_response(self):
-            yield NS(error=error)
+            yield Result(api_error_status=status) if result_only else Assistant(error=error)
 
     def request(operation, body, **kwargs):
         try:
@@ -388,6 +431,7 @@ def test_sdk_errors_use_one_retry_budget(isolated_home, error, status, attempts)
     with pytest.raises(agent.ModelError) as caught:
         a.call_model()
     assert (caught.value.status, len(calls), len(waits)) == (status, attempts, attempts - 1)
+    assert "private request details" not in a.failure_text(caught.value)
     if status == 401:
         message = a.failure_text(caught.value)
         assert "claude auth login" in message and "api-key-env" not in message
@@ -532,7 +576,7 @@ def test_bridge_warm_interrupt_keeps_subprocess_alive(monkeypatch, isolated_home
         '        print(json.dumps({"result": {"pid": os.getpid()}}), flush=True)\n'
     )
     bridge = claude.Bridge()
-    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, {}))
+    monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, os.environ.copy()))
     real_popen = subprocess.Popen
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-u", "-c", script], **kw))
 
