@@ -1276,6 +1276,8 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
+        if status == 401 and self.provider.name == _providers.CLAUDE_AGENT:
+            return "Claude Code sign-in was not accepted. Run `claude auth login` to sign in again."
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:

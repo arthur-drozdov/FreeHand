@@ -7,6 +7,7 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Add an experimental Claude Agent provider for terminal sessions using the local Claude Code CLI (#935).
 - Complete multiple skills with `/` while composing a terminal message, without sending it early (#772).
 - Show the output of a personal status command above the terminal footer, with optional idle refresh (#739).
 

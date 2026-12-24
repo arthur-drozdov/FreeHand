@@ -35,6 +35,8 @@ class Bridge(copilot.Bridge):
     label = "Claude Agent"
     install = INSTALL
     supports_interrupt = True
+    default_error_status = 502
+    idle_seconds = 600  # Long shell commands can keep an MCP result pending between model requests.
 
     def account_identity(self) -> None:
         return None  # No Freehand credential or login cache to watch.

@@ -19,7 +19,7 @@ except ImportError:
     import osutil
     import pylaunch
 
-IDLE_SECONDS = 600
+IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
 
 
@@ -77,6 +77,8 @@ class Bridge:
     label = "Copilot"
     install = INSTALL
     supports_interrupt = False
+    default_error_status = 400
+    idle_seconds: float | None = None
 
     def __init__(self) -> None:
         self.process: Any = None
@@ -179,9 +181,10 @@ class Bridge:
                     if not isinstance(message, dict):
                         raise CopilotError(f"The {self.label} adapter sent an invalid response.")
                     if "error" in message:
-                        raise CopilotError(str(message["error"]), int(message.get("status") or 502))
+                        status = int(message.get("status") or self.default_error_status)
+                        raise CopilotError(str(message["error"]), status)
                     if "result" in message:
-                        self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
+                        self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
                         self.idle.daemon = True
                         self.idle.start()
                         return message["result"]
@@ -191,7 +194,7 @@ class Bridge:
                         notify(message)
             except BaseException:
                 if cancelled and operation == "call" and self.supports_interrupt and self._interrupt(write_done):
-                    self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
+                    self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
                     self.idle.daemon = True
                     self.idle.start()
                     raise

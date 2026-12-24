@@ -1,9 +1,10 @@
-# Claude Agent
+# Claude Agent (experimental)
 
-This optional CLI provider uses the installed `claude` binary through the Claude Agent SDK. It is not the
+This experimental terminal provider uses the installed `claude` binary through the Claude Agent SDK. It is not the
 `anthropic` Messages API provider. Results are not directly comparable with Freehand’s API benchmarks.
 
-Install Claude Code and the `claude-agent` extra. Sign in through Claude Code, not through Freehand:
+Use an up-to-date Claude Code CLI and install the `claude-agent` extra. Claude Code 2.1.248 or newer is required
+for verbatim prompts. The CLI must also support blocking failed tool hooks. Sign in through Claude Code:
 
 ```sh
 uv tool install 'freehand-ai[claude-agent]'

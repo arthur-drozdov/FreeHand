@@ -5,7 +5,9 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -102,6 +104,18 @@ async def read():
             continue
         _control.active_id = msg_id
         return msg
+
+
+def check_version(cli):
+    # Older CLIs silently interpret Freehand's composed history even with verbatim_prompts enabled.
+    try:
+        version = subprocess.run([cli, "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                 timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Problem("Could not check Claude Code. Verify that `claude --version` works.") from None
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version)
+    if not match or tuple(map(int, match.groups())) < (2, 1, 248):
+        raise Problem("Update Claude Code to 2.1.248 or later to preserve Freehand prompts verbatim.")
 
 
 def subscription(info):
@@ -279,58 +293,73 @@ class Handoff:
     """The MCP callback cannot execute anything. Only Freehand can supply the result."""
 
     def __init__(self):
-        self.pending = asyncio.Queue()
-        self.waiting = []
+        self.turns = {}
+        self.admitted = None
+
+    def turn(self, call_id):
+        if not call_id:
+            raise Problem("Claude Code omitted a tool call ID.")
+        if call_id not in self.turns:
+            self.turns[call_id] = asyncio.get_running_loop().create_future()
+        return self.turns[call_id]
+
+    async def before_tool(self, event, tool_use_id, context):
+        # Only PreToolUse carries an ID. Release one matching callback at a time, even for identical inputs.
+        call_id = event.get("tool_use_id") or tool_use_id
+        turn = await self.turn(call_id)
+        if turn is None or turn[2].done() or self.admitted is not None:
+            raise Problem("Claude Code tool request is no longer active.")
+        if turn[:2] != (event["tool_name"], event["tool_input"]):
+            turn[2].set_exception(Problem("Claude Code tool input mismatch."))
+            raise Problem("Claude Code tool input mismatch.")
+        self.admitted = turn
+        return {}
 
     def tool(self, sdk, spec, control=None):
         async def wait(args):
             if control and control.interrupted.is_set():
                 return {"content": [{"type": "text", "text": "[interrupted by the user]"}], "is_error": True}
+            if not self.admitted or self.admitted[:2] != ("mcp__freehand__" + spec["name"], args):
+                raise Problem("Claude Code sent an unexpected tool callback.")
+            _, _, ready = self.admitted
+            self.admitted = None
             future = asyncio.get_running_loop().create_future()
-            await self.pending.put((spec["name"], args, future))
+            ready.set_result(future)
             value = await future
             blocks = value if isinstance(value, list) else [{"type": "text", "text": str(value)}]
             return {"content": blocks}
         return sdk.SdkMcpTool(spec["name"], spec["description"], spec["parameters"], wait)
 
     def abort(self):
-        while not self.pending.empty():
-            self.waiting.append(self.pending.get_nowait())
-        while self.waiting:
-            _, _, future = self.waiting.pop(0)
-            if not future.done():
-                future.set_result("[interrupted by the user]")
+        self.admitted = None
+        for turn in self.turns.values():
+            if not turn.done():
+                turn.set_result(None)
+        self.turns.clear()
 
     async def handoff(self, request, output, response, client=None, control=None):
-        call = output["tool_calls"][0]["function"]
-        expected = (call["name"], json.loads(call["arguments"]))
-        while True:
-            for index, pending in enumerate(self.waiting):
-                if pending[:2] == expected:
-                    _, _, future = self.waiting.pop(index)
-                    break
-            else:
-                if control and control.interrupted.is_set():
-                    self.abort()
-                    return request, False
-                get_task = asyncio.create_task(self.pending.get())
-                if control is not None:
-                    int_task = asyncio.create_task(control.interrupted.wait())
-                    done, pending_tasks = await asyncio.wait(
-                        {get_task, int_task}, timeout=60, return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending_tasks:
-                        task.cancel()
-                    if not done:
-                        raise asyncio.TimeoutError()
-                    if int_task in done and control.interrupted.is_set():
-                        self.abort()
-                        return request, False
-                    self.waiting.append(get_task.result())
-                else:
-                    self.waiting.append(await asyncio.wait_for(get_task, 60))
-                continue
-            break
+        call = output["tool_calls"][0]
+        ready = asyncio.get_running_loop().create_future()
+        fn = call["function"]
+        self.turn(call["id"]).set_result(("mcp__freehand__" + fn["name"], json.loads(fn["arguments"]), ready))
+        interrupt = asyncio.create_task(control.interrupted.wait()) if control else None
+        try:
+            done, _ = await asyncio.wait({ready, interrupt} if interrupt else {ready}, timeout=60,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if control and control.interrupted.is_set():
+                if ready.done() and not ready.exception():
+                    ready.result().cancel()
+                self.abort()
+                return request, False
+            if not done:
+                raise Problem("Claude Code did not deliver the expected tool callback.")
+            future = ready.result()
+        finally:
+            if interrupt:
+                interrupt.cancel()
+            self.turns.pop(call["id"], None)
+            self.admitted = None
+            ready.cancel()
         emit(result=response)
         if control is not None:
             control.in_handoff = True
@@ -402,8 +431,8 @@ async def query(sdk, client, request, tools, items=None, control=None):
             elif isinstance(event, sdk.AssistantMessage):
                 if event.error:
                     err_name = str(event.error)
-                    status = (429 if "rate_limit" in err_name else 503 if "overload" in err_name
-                              else 401 if "auth" in err_name else 502)
+                    status = {"authentication_failed": 401, "billing_error": 402, "invalid_request": 400,
+                              "rate_limit": 429, "overloaded": 503, "overloaded_error": 503}.get(err_name, 502)
                     raise Problem(f"Claude Code returned {err_name}.", status=status)
                 model = event.model
                 message_id = getattr(event, "message_id", None)
@@ -437,6 +466,7 @@ async def query(sdk, client, request, tools, items=None, control=None):
             return request, INTERRUPTED
         raise Problem("Claude Code stopped before completing the turn.")
     finally:
+        tools.abort()
         if control is not None:
             control.in_query = False
             control.in_handoff = False
@@ -448,6 +478,7 @@ async def run(request, control=None):
     cli = shutil.which("claude")
     if not cli:
         raise Problem("Install Claude Code first.")
+    check_version(cli)
     while request:
         if control and control.interrupted.is_set():
             control.interrupted.clear()
@@ -456,12 +487,15 @@ async def run(request, control=None):
         handoff = Handoff()
         tools = [handoff.tool(sdk, t, control=control) for t in request.get("tools", [])]
         servers = {"freehand": sdk.create_sdk_mcp_server(name="freehand", tools=tools)} if tools else {}
+        # A second hook may wait while Freehand is executing the previous command (up to the idle timeout).
+        hooks = {"PreToolUse": [sdk.HookMatcher(matcher="^mcp__freehand__", hooks=[handoff.before_tool],
+                                                timeout=660, on_failure="block")]} if tools else None
         with tempfile.TemporaryDirectory() as cwd:
             options = sdk.ClaudeAgentOptions(
                 cli_path=cli, cwd=cwd, tools=[], setting_sources=[], strict_mcp_config=True, mcp_servers=servers,
                 allowed_tools=[f"mcp__freehand__{tool.name}" for tool in tools], system_prompt=request.get("prompt"),
                 model=request.get("model"), effort=request.get("effort"), include_partial_messages=True,
-                max_buffer_size=16 * 1024 * 1024,
+                verbatim_prompts=True, hooks=hooks, max_buffer_size=16 * 1024 * 1024,
                 env=({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(request["max_output_tokens"])}
                      if request.get("max_output_tokens") else {}), extra_args={"no-session-persistence": None})
             if control is not None:
@@ -491,6 +525,8 @@ async def run(request, control=None):
                         items = suffix(previous, output, request)
                         if not items or any(row.get("role") != "user" for row in items):
                             break
+            except sdk.CLIConnectionError:
+                raise Problem("Cannot connect to Claude Code. Check your installation and update the CLI.") from None
             finally:
                 if control is not None:
                     control.in_connect = False

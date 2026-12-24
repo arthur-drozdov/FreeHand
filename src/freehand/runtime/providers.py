@@ -1721,7 +1721,7 @@ class ClaudeAgent(Chat):
             body["max_output_tokens"] = cfg["max_output_tokens"]
         agent.sending(body, "items")
         agent._last_transport = "claude-agent-sdk"
-        agent._resp = self.bridge
+        # The bridge polls _check_cancel and can interrupt the SDK without closing its session.
 
         def notify(message: dict[str, Any]) -> None:
             if message.get("event"):
@@ -1736,10 +1736,8 @@ class ClaudeAgent(Chat):
             return result
         except copilot.CopilotError as exc:
             agent._check_cancel()
-            retry_after = 2.0 if exc.status in (502, 503, 504) else None
-            raise HTTPStatusError(exc.status, str(exc), retry_after=retry_after) from None
-        finally:
-            agent._resp = None
+            # The request layer already retries 5xx. Only upstream advice should trigger a second retry budget.
+            raise HTTPStatusError(exc.status, str(exc)) from None
 
 
 PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, CLAUDE_AGENT: ClaudeAgent}

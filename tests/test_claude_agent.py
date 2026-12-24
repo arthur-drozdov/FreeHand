@@ -1,12 +1,15 @@
 """Fake Claude events only. The CLI and SDK are not needed to run these tests."""
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
 
 from freehand import claude_bridge as worker, cli, session, ui
-from freehand.runtime import agent, claude, providers
+from freehand.runtime import agent, claude, copilot, providers
 
 
 def test_subscription_only(monkeypatch):
@@ -75,6 +78,12 @@ def test_matching_prefix_only():
         assert worker.continuation(start, output, {**following, **change}) is None
 
 
+async def sdk_tool(tools, callback, block):
+    event = {"tool_name": block.name, "tool_input": block.input, "tool_use_id": block.id}
+    await tools.before_tool(event, block.id, {})
+    return await callback(block.input)
+
+
 def test_handoff(monkeypatch):
     class Assistant(NS):
         error = None
@@ -110,7 +119,7 @@ def test_handoff(monkeypatch):
             assert message == "question"
 
         async def receive_response(self):
-            pending = asyncio.create_task(callback(Tool.input))
+            pending = asyncio.create_task(sdk_tool(tools, callback, Tool))
             yield Assistant(content=[Tool()])
             assert (await pending)["content"][0]["text"] == "fresh result"
             yield Assistant(content=[Text()])
@@ -161,7 +170,7 @@ def test_midturn_steer_delivered_via_client_query_before_tool_result(monkeypatch
             order.append(("query", message))
 
         async def receive_response(self):
-            pending = asyncio.create_task(callback(Tool.input))
+            pending = asyncio.create_task(sdk_tool(tools, callback, Tool))
             yield Assistant(content=[Tool()])
             tool_resp = await pending
             order.append(("tool_result", tool_resp["content"][0]["text"]))
@@ -317,39 +326,153 @@ def test_log_exception_omits_message_and_uses_private_mode(monkeypatch, isolated
     text = log_path.read_text(encoding="utf-8")
     assert "FakeProcessError" in text and "exit_code=137" in text
     assert "SECRET_PROMPT_CONTENT" not in text
-    assert (log_path.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (log_path.stat().st_mode & 0o777) == 0o600
 
 
-def test_bridge_error_without_status_defaults_to_502(monkeypatch):
-    import subprocess
-    import sys
-    from freehand.runtime import copilot
-
-    script = 'import json,sys\nsys.stdin.readline()\nprint(json.dumps({"error":"adapter crashed"}),flush=True)\n'
-    bridge = copilot.Bridge()
+@pytest.mark.parametrize("bridge_cls,status,seconds", [(copilot.Bridge, 400, 60), (claude.Bridge, 502, 600)])
+def test_provider_bridge_defaults(monkeypatch, bridge_cls, status, seconds):
+    script = (
+        'import json,sys\nsys.stdin.readline()\nprint(json.dumps({"result":{}}),flush=True)\n'
+        'sys.stdin.readline()\nprint(json.dumps({"error":"adapter crashed"}),flush=True)\n'
+    )
+    bridge = bridge_cls()
     monkeypatch.setattr(bridge, "launch", lambda: (sys.executable, {}))
     monkeypatch.setattr(bridge, "module", "nonexistent")
     real_popen = subprocess.Popen
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-u", "-c", script], **kw))
-    with pytest.raises(copilot.CopilotError) as err:
+    try:
         bridge.request("call", {})
-    assert err.value.status == 502 and "adapter crashed" in str(err.value)
+        assert bridge.idle.interval == seconds
+        with pytest.raises(copilot.CopilotError) as err:
+            bridge.request("call", {})
+        assert err.value.status == status and "adapter crashed" in str(err.value)
+    finally:
+        bridge.close()
 
 
-def test_transient_bridge_errors_request_retry(monkeypatch):
-    from freehand.runtime import copilot
+def claude_session(root):
+    cfg = session.new_config(root, interactive=True, overrides={"provider": "claude-agent"})
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    a = agent.Agent(root)
+    a.load_config()
+    a.provider = providers.ClaudeAgent()
+    a.items = [a.provider.note("hello")]
+    return a
 
-    provider = providers.ClaudeAgent()
-    fake = NS(cfg={"model": "opus"}, prompt="p", items=[], tools=[], sending=lambda *a: None,
-              _on_stream=lambda *a: None, _check_cancel=lambda: None)
-    for status, expect_retry in [(502, True), (503, True), (504, True), (400, False), (401, False)]:
-        def fail(*args, _status=status, **kwargs):
-            raise copilot.CopilotError("boom", _status)
-        provider.bridge = NS(request=fail)
-        with pytest.raises(providers.HTTPStatusError) as err:
-            provider.send(fake, None, "claude-agent")
-        assert err.value.status == status
-        assert (err.value.retry_after is not None) is expect_retry
+
+@pytest.mark.parametrize("error,status,attempts", [
+    ("billing_error", 402, 1), ("invalid_request", 400, 1), ("authentication_failed", 401, 1),
+    ("rate_limit", 429, 1), ("server_error", 502, 5), ("overloaded", 503, 5),
+])
+def test_sdk_errors_use_one_retry_budget(isolated_home, error, status, attempts):
+    sdk = NS(AssistantMessage=NS, types=NS(StreamEvent=type("Stream", (), {})))
+    calls, waits = [], []
+
+    class Client:
+        async def query(self, message):
+            calls.append(message)
+
+        async def receive_response(self):
+            yield NS(error=error)
+
+    def request(operation, body, **kwargs):
+        try:
+            asyncio.run(worker.query(sdk, Client(), body, worker.Handoff()))
+        except worker.Problem as exc:
+            raise copilot.CopilotError(str(exc), exc.status) from None
+
+    a = claude_session(isolated_home)
+    a.provider.bridge = NS(request=request)
+    a._sleep = waits.append
+    with pytest.raises(agent.ModelError) as caught:
+        a.call_model()
+    assert (caught.value.status, len(calls), len(waits)) == (status, attempts, attempts - 1)
+    if status == 401:
+        message = a.failure_text(caught.value)
+        assert "claude auth login" in message and "api-key-env" not in message
+
+
+def test_client_uses_verbatim_prompts(monkeypatch):
+    class Client:
+        def __init__(self, options):
+            assert options.verbatim_prompts
+            assert options.hooks["PreToolUse"][0].on_failure == "block"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get_server_info(self):
+            return {"account": {"subscriptionType": "Claude Max", "apiProvider": "firstParty"}, "models": []}
+
+    sdk = NS(ClaudeSDKClient=Client, ClaudeAgentOptions=NS, HookMatcher=NS,
+             SdkMcpTool=lambda name, *args: NS(name=name), create_sdk_mcp_server=lambda **kwargs: NS())
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+    monkeypatch.setattr(worker.shutil, "which", lambda name: "claude")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: NS(stdout="2.1.354 (Claude Code)"))
+    asyncio.run(worker.run({"operation": "models", "tools": agent.tool_specs()}))
+
+
+@pytest.mark.parametrize("version", ["2.1.247 (Claude Code)", "unknown"])
+def test_require_cli_with_verbatim_prompts(monkeypatch, version):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: NS(stdout=version))
+    with pytest.raises(worker.Problem, match="2.1.248"):
+        worker.check_version("claude")
+
+
+def test_mismatched_hook_does_not_dispatch(monkeypatch):
+    tools = worker.Handoff()
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda **data: events.append(data))
+
+    async def exercise():
+        event = {"tool_name": "mcp__freehand__bash", "tool_use_id": "A", "tool_input": {"command": "date"}}
+        call = {"id": "A", "function": {"name": "bash", "arguments": json.dumps({"command": "pwd"})}}
+        pending = asyncio.create_task(tools.before_tool(event, "A", {}))
+        with pytest.raises(worker.Problem, match="mismatch"):
+            await tools.handoff({}, {"tool_calls": [call]}, {})
+        with pytest.raises(worker.Problem):
+            await pending
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
+    assert not events
+
+
+def test_identical_tools_in_reverse_order(monkeypatch):
+    request = {"items": [{"role": "user", "content": "go"}]}
+    args = {"command": "date"}
+    sdk = NS(SdkMcpTool=lambda *args: args[-1])
+    tools = worker.Handoff()
+    callback = tools.tool(sdk, agent.tool_specs()[0])
+    events = []
+    monkeypatch.setattr(worker, "emit", lambda **data: events.append(data))
+
+    async def invoke(call_id):
+        block = NS(name="mcp__freehand__bash", input=args, id=call_id)
+        return (await sdk_tool(tools, callback, block))["content"][0]["text"]
+
+    async def exercise():
+        tasks = [asyncio.create_task(invoke(k)) for k in ("B", "A")]
+        await asyncio.sleep(0)
+        req = request
+        for call_id in ("A", "B"):
+            function = {"name": "bash", "arguments": json.dumps(args)}
+            output = {"role": "assistant", "tool_calls": [{"id": call_id, "function": function}]}
+
+            async def read():
+                reply = providers.ClaudeAgent().tool_result(call_id, "result " + call_id)
+                return {"items": req["items"] + [output, reply]}
+
+            monkeypatch.setattr(worker, "read", read)
+            req, resumed = await tools.handoff(req, output, {"output": output})
+            assert resumed
+        assert await asyncio.gather(*tasks) == ["result B", "result A"]
+        assert len(events) == 2
+
+    asyncio.run(asyncio.wait_for(exercise(), 2))
 
 
 def test_interrupted_suffix_and_warm_query_interrupt(monkeypatch):
@@ -391,15 +514,13 @@ def test_interrupted_suffix_and_warm_query_interrupt(monkeypatch):
     assert client_interrupted == [True] and events == [{"interrupted": True}]
 
 
-def test_bridge_warm_interrupt_keeps_subprocess_alive(monkeypatch):
-    import subprocess
-    import sys
-
+def test_bridge_warm_interrupt_keeps_subprocess_alive(monkeypatch, isolated_home):
     script = (
         'import json,os,sys\n'
         'while line := sys.stdin.readline():\n'
         '    msg = json.loads(line)\n'
-        '    if msg["operation"] == "call" and msg.get("wait"):\n'
+        '    if msg["operation"] == "call" and msg.get("items"):\n'
+        '        print(json.dumps({"event": "response.status"}), flush=True)\n'
         '        nxt = json.loads(sys.stdin.readline())\n'
         '        if nxt["operation"] == "interrupt":\n'
         '            print(json.dumps({"interrupted": True}), flush=True)\n'
@@ -421,21 +542,24 @@ def test_bridge_warm_interrupt_keeps_subprocess_alive(monkeypatch):
     try:
         first = bridge.request("call", {})
         pid1 = first["pid"]
-        ticks = [0]
-
-        def cancel_after_one():
-            ticks[0] += 1
-            if ticks[0] >= 2:
-                raise FakeCancel()
-
-        with pytest.raises(FakeCancel):
-            bridge.request("call", {"wait": True}, check=cancel_after_one)
+        a = claude_session(isolated_home)
+        a.provider.bridge = bridge
+        a._on_stream = lambda *args: a.cancel()
+        with pytest.raises(agent.Cancelled):
+            a.call_model()
         assert bridge.process is not None and bridge.process.poll() is None
         second = bridge.request("call", {})
         assert second["pid"] == pid1
 
         # If the bridge reports an error instead of acking the interrupt, fall back to closing cleanly.
-        ticks[0] = 0
+        ticks = 0
+
+        def cancel_after_one():
+            nonlocal ticks
+            ticks += 1
+            if ticks >= 2:
+                raise FakeCancel()
+
         with pytest.raises(FakeCancel):
             bridge.request("call", {"fail_interrupt": True}, check=cancel_after_one)
         assert bridge.process is None
