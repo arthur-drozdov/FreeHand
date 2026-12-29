@@ -1876,7 +1876,7 @@ class Copilot(Chat):
 
 
 class ClaudeAgent(Chat):
-    """Editable Chat history, but no HTTP endpoint or API key."""
+    """Editable Chat history, but no HTTP endpoint or API key. Supports default and hot-reloaded Claude profiles."""
 
     name = CLAUDE_AGENT
     api_base = "https://claude.ai"
@@ -1884,10 +1884,13 @@ class ClaudeAgent(Chat):
 
     def __init__(self) -> None:
         self.bridge = None
+        self._bridge_profile: str | None = None
 
     def close(self) -> None:
         if self.bridge is not None:
             self.bridge.close()
+            self.bridge = None
+        self._bridge_profile = None
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         try:
@@ -1898,14 +1901,25 @@ class ClaudeAgent(Chat):
         cfg = agent.cfg
         if not claude.valid(cfg):
             raise HTTPStatusError(400, claude.CONFIG_ERROR)
+        prof, model = claude.split_profile_model(cfg["model"])
+        pid = prof["id"] if prof is not None else None
+        refreshed = False
+        if prof is not None:
+            try:
+                refreshed = claude.ensure_profile_fresh(prof)
+            except copilot.CopilotError as exc:
+                raise HTTPStatusError(exc.status, str(exc)) from None
+        if self.bridge is not None and (self._bridge_profile != pid or refreshed):
+            self.close()
         if self.bridge is None:
-            self.bridge = claude.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
+            self.bridge = claude.ProfileBridge(pid) if pid else claude.Bridge()
+            self._bridge_profile = pid
+        body = {"model": model, "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         if cfg.get("max_output_tokens"):
             body["max_output_tokens"] = cfg["max_output_tokens"]
         agent.sending(body, "items")
-        agent._last_transport = "claude-agent-sdk"
+        agent._last_transport = f"claude-agent-sdk-{pid}" if pid else "claude-agent-sdk"
         # The bridge polls _check_cancel and can interrupt the SDK without closing its session.
 
         def notify(message: dict[str, Any]) -> None:

@@ -244,7 +244,9 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     except Exception:  # noqa: BLE001  a provider this version does not know
         own = ""
     if provider == providers.CLAUDE_AGENT:
-        return "Claude Code"
+        from freehand.runtime import claude
+        prof, _ = claude.split_profile_model(cfg.get("model"))
+        return f"Claude Code ({prof['id']})" if prof is not None else "Claude Code"
     if provider == providers.COPILOT:
         return "GitHub Copilot"
     if base and own and base != own:
@@ -281,6 +283,11 @@ def plan_text(agent: Agent) -> str:
         return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
                 else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.CLAUDE_AGENT:
+        from freehand.runtime import claude
+        prof, _ = claude.split_profile_model(agent.cfg.get("model"))
+        if prof is not None:
+            who = prof["email"] or prof["label"]
+            return f"Claude Code subscription ({who})"
         return "Claude Code subscription (Claude Agent SDK)"
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
@@ -3529,8 +3536,13 @@ def models_key(cfg: dict[str, Any]) -> tuple[str, ...]:
     if gw:
         return ("gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
                 json.dumps(gw, sort_keys=True))
-    return (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
-            str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
+    prov = str(cfg.get("provider") or "openai-responses")
+    extra: tuple[str, ...] = ()
+    if prov == providers.CLAUDE_AGENT:
+        from freehand.runtime import claude
+        extra = (claude.profiles_stamp(),)
+    return (prov, str(cfg.get("api_base") or ""),
+            str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto")) + extra
 
 
 def models_scope(cfg: dict[str, Any]) -> str:

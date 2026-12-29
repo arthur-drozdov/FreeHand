@@ -1119,6 +1119,13 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+        elif parts == ["api", "claude-profiles"]:
+            from freehand.runtime import claude
+            self.json({
+                "path": str(claude.profiles_path()),
+                "stamp": claude.profiles_stamp(),
+                "profiles": claude.profiles_status(),
+            })
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]

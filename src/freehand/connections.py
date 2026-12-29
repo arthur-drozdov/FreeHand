@@ -29,7 +29,9 @@ def config_of(settings: dict) -> dict:
 
 def label(config: dict) -> str:
     if config.get("provider") == providers.CLAUDE_AGENT:
-        return "Claude Code"
+        from freehand.runtime import claude
+        prof, _ = claude.split_profile_model(config.get("model"))
+        return f"Claude Code ({prof['id']})" if prof is not None else "Claude Code"
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
     if config.get("gateway"):
@@ -103,6 +105,11 @@ def credential(config: dict) -> dict:
     prov = providers.get(config.get("provider") or providers.RESPONSES)
     if prov.name == providers.CLAUDE_AGENT:
         from freehand.runtime import claude
+        prof, _ = claude.split_profile_model(config.get("model"))
+        if prof is not None:
+            who = prof["email"] or prof["label"]
+            return {"source": f"Claude Code ({who})", "variable": "",
+                    "ready": not claude.profile_problem(prof["id"], config), "saved": False}
         return {"source": "Claude Code", "variable": "", "ready": not claude.problem(config), "saved": False}
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot

@@ -1232,7 +1232,12 @@ class Agent:
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
         if self.provider.name == _providers.CLAUDE_AGENT:
-            return None, "claude-agent"
+            try:
+                from . import claude as _claude
+            except ImportError:
+                import claude as _claude  # type: ignore[no-redef]
+            prof, _ = _claude.split_profile_model((getattr(self, "cfg", None) or {}).get("model"))
+            return None, (f"claude-{prof['id']}" if prof is not None else "claude-agent")
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
@@ -1362,6 +1367,13 @@ class Agent:
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.CLAUDE_AGENT:
+            try:
+                from . import claude as _claude
+            except ImportError:
+                import claude as _claude  # type: ignore[no-redef]
+            prof, _ = _claude.split_profile_model((getattr(self, "cfg", None) or {}).get("model"))
+            if prof is not None:
+                return f"{prof['label']} Claude Code sign-in was not accepted. Refresh credentials in {prof['config_dir']}."
             return "Claude Code sign-in was not accepted. Run `claude auth login` to sign in again."
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."

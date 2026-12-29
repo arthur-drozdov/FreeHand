@@ -37,3 +37,44 @@ accepts a user prompt rather than a Messages array, so previous text messages ar
 replay. This is not equivalent to native message history. Inline PNG, JPEG, WebP and GIF images are sent as
 SDK image blocks. Remote image URLs are rejected. Freehand still saves its own
 session history and traces. The SDK may add its own instructions or manage context separately.
+
+## Multiple subscription profiles (hot-reloaded)
+
+To use more than one Claude Code subscription account without overwriting `~/.claude`, create
+`~/.freehand/claude-profiles.json` (or point `FREEHAND_CLAUDE_PROFILES` at a JSON file). Freehand
+reloads this file automatically by `(mtime, size)` whenever models are listed or a turn starts — no
+daemon restart is required:
+
+```json
+{
+  "profiles": [
+    {
+      "id": "work",
+      "label": "Work",
+      "email": "you@company.com",
+      "config_dir": "~/.claude-work"
+    },
+    {
+      "id": "team",
+      "label": "Team",
+      "email": "team@company.com",
+      "config_dir": "~/.claude-team",
+      "refresh_cmd": ["/path/to/sync-oauth-helper", "--ensure-fresh"],
+      "refresh_margin_s": 900,
+      "disallow_local_refresh": true
+    }
+  ]
+}
+```
+
+- Sign in once per profile with `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login`.
+- Each enabled profile exposes `<id>/<model>` entries (for example `work/opus` or `work/claude-sonnet-4-6`)
+  alongside the default Claude Code models. Omit `models` to inherit the discovered model list, or set
+  `"enabled": false` to hide a profile immediately.
+- Switching between profiles mid-session swaps the underlying `ProfileBridge` cleanly on the next turn.
+- If a profile's credentials are mirrored from another host (where Anthropic's single-use refresh tokens
+  must remain owned by that host), set `refresh_cmd` and `"disallow_local_refresh": true` so Freehand
+  syncs fresh tokens before expiry and fails closed with HTTP 401 rather than rotating the remote
+  refresh token locally.
+- `GET /api/claude-profiles` returns safe status metadata (`ready`, `problem`, `access_token_seconds_remaining`)
+  without exposing tokens or secrets.
