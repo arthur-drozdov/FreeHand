@@ -1851,4 +1851,20 @@ export default {
   "Remove worktree?": "Çalışma ağacı kaldırılsın mı?",
   "Remove skill?": "Beceri kaldırılsın mı?",
   "restored": "Geri yüklendi",
+  "Send now": "Şimdi gönder",
+  "Queue": "Sıraya al",
+  "Queued": "Sırada",
+  "Sending…": "Gönderiliyor…",
+  "Steering": "Yönlendiriliyor",
+  "Already sent to the model": "Modele zaten gönderildi",
+  "Stop the current turn and send this message now": "Mevcut turu durdur ve bu mesajı şimdi gönder",
+  "Queue for after this turn": "Bu turdan sonrası için sıraya al",
+  "Queued for after this turn — click to send sooner":
+    "Bu turdan sonrası için sırada — daha erken göndermek için tıklayın",
+  "Sent to the running model call": "Çalışan model çağrısına gönderildi",
+  "Accepted by the model mid-turn — it is reading this now":
+    "Model tarafından tur ortasında kabul edildi — şimdi okuyor",
+  "Sending to the model": "Modele gönderiliyor",
+  "Steering the model now": "Model şimdi yönlendiriliyor",
+  "Timed out waiting for the current turn to stop.": "Mevcut turun durması beklenirken zaman aşımına uğradı.",
 };

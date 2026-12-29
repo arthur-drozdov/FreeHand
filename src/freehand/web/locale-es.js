@@ -1877,4 +1877,20 @@ export default {
   "Remove worktree?": "¿Eliminar el árbol de trabajo?",
   "Remove skill?": "¿Eliminar la habilidad?",
   "restored": "Restaurado",
+  "Send now": "Enviar ahora",
+  "Queue": "Encolar",
+  "Queued": "En cola",
+  "Sending…": "Enviando…",
+  "Steering": "Dirigiendo",
+  "Already sent to the model": "Ya enviado al modelo",
+  "Stop the current turn and send this message now": "Detener el turno actual y enviar este mensaje ahora",
+  "Queue for after this turn": "Encolar para después de este turno",
+  "Queued for after this turn — click to send sooner":
+    "En cola para después de este turno — haz clic para enviar antes",
+  "Sent to the running model call": "Enviado a la llamada en curso del modelo",
+  "Accepted by the model mid-turn — it is reading this now":
+    "Aceptado por el modelo a mitad de turno — lo está leyendo ahora",
+  "Sending to the model": "Enviando al modelo",
+  "Steering the model now": "Dirigiendo el modelo ahora",
+  "Timed out waiting for the current turn to stop.": "Se agotó el tiempo esperando a que se detenga el turno actual.",
 };

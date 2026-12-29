@@ -459,8 +459,19 @@ class Controller:
         cfg, m = self.agent.cfg, self.agent.meta
         info = session.info(self.dir)
         with self.lock:
-            queued, waiting = list(self.queued), list(self.waiting)
+            queued, waiting = list(self.queued), [dict(e) for e in self.waiting]
             resuming = bool(self.doing and self.doing["kind"] == "retrying")
+        pending_steer, accepted_steer = self.agent.steer_in_flight()
+        for e in waiting:
+            if e.get("mode") != "steer" or e.get("images"):
+                continue
+            t = e["text"]
+            if t in accepted_steer:
+                accepted_steer.remove(t)
+                e["steer_status"] = "accepted"
+            elif t in pending_steer:
+                pending_steer.remove(t)
+                e["steer_status"] = "pending"
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -667,6 +678,8 @@ class Controller:
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
                        "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
+        elif kind == "queue_state":
+            self.emit({"type": "queue_changed", "state": self.state()})
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
             self.emit({"type": "retry", **data})

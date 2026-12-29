@@ -783,6 +783,8 @@ class Agent:
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
+        self._cancel_steer: Any = None                 # cancels/checks live steer before unqueueing
+        self._steer_in_flight: Any = None              # returns (pending, accepted) on active live steer
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
@@ -913,14 +915,22 @@ class Agent:
     def withdraw_pending(self, text: str) -> list[dict[str, Any]] | None:
         """Take back the latest matching message. An empty list means text only, None means not withdrawn."""
         with self._inbox_lock:
+            inbox_count = sum(1 for q, imgs in self._inbox if q == text and not imgs)
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
                 if queued == text:
-                    if self._steer is not None and not images:  # the live transport may already have it
-                        return None
+                    if self._steer is not None and not images:
+                        cancel = self._cancel_steer
+                        if cancel is None or not cancel(text, inbox_count):
+                            return None
                     del self._inbox[i]
                     return images
             return None
+
+    def steer_in_flight(self) -> tuple[list[str], list[str]]:
+        """Snapshot of (pending, accepted) texts currently steered over the active WebSocket, if any."""
+        fn = self._steer_in_flight
+        return fn() if fn is not None else ([], [])
 
     def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
         """Take queued messages with their image parts, in delivery order."""

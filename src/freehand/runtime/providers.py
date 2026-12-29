@@ -477,6 +477,20 @@ class Responses:
 
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
+
+            def cancel_steer(text: str, inbox_count: int = 1) -> bool:
+                with lock:
+                    for i in range(len(state["early"]) - 1, -1, -1):
+                        if state["early"][i] == text:
+                            del state["early"][i]
+                            return True
+                    in_flight = state["pending"].count(text) + state["accepted"].count(text) + consumed.count(text)
+                    return inbox_count > in_flight
+
+            def steer_in_flight() -> tuple[list[str], list[str]]:
+                with lock:
+                    return list(state["pending"]), list(state["accepted"]) + list(consumed)
+
             items = _ResponseItems()
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
@@ -484,6 +498,8 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent._cancel_steer = cancel_steer
+                agent._steer_in_flight = steer_in_flight
                 ws.send_json(request)
                 watch.start()
                 while True:
@@ -499,25 +515,39 @@ class Responses:
                     kind = str(d.get("type") or "")
                     ended = False
                     if kind == "response.steer.accepted":
+                        changed = False
                         with lock:
                             if state["pending"]:
                                 state["accepted"].append(state["pending"].pop(0))
+                                changed = True
+                        if changed:
+                            agent.observe("queue_state")
                     elif kind == "response.steer.failed":
+                        changed = False
                         with lock:
                             if state["pending"]:
                                 state["pending"].pop(0)
+                                changed = True
+                        if changed:
+                            agent.observe("queue_state")
                     else:
                         if kind == "response.created":
+                            changed = False
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
-                                    output.extend(self.user([{"type": "input_text", "text": t}])
-                                                  for t in state["accepted"])
-                                    consumed.extend(state["accepted"])
-                                    state["accepted"] = []
+                                    if state["accepted"]:
+                                        output.extend(self.user([{"type": "input_text", "text": t}])
+                                                      for t in state["accepted"])
+                                        consumed.extend(state["accepted"])
+                                        state["accepted"] = []
+                                        changed = True
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:
-                                    send_steer(text)
+                                    if send_steer(text):
+                                        changed = True
+                            if changed:
+                                agent.observe("queue_state")
                             items, streaming = _ResponseItems(), True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
@@ -545,9 +575,16 @@ class Responses:
                 watch.stop()
                 with lock:
                     state["open"] = False
+                    consumed_n = len(consumed)
                 agent._steer = None
+                agent._cancel_steer = None
+                agent._steer_in_flight = None
                 agent._resp = None
                 ws.close()
+                with agent._inbox_lock:
+                    has_leftover = len(agent._inbox) > consumed_n
+                if has_leftover:
+                    agent.observe("queue_state")
         result = dict(last or {})
         result["output"] = output
         result["_steered"] = consumed

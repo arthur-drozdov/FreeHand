@@ -102,3 +102,126 @@ def test_image_messages_wait_whole_and_later_text_does_not_overtake_them(tmp_pat
     agent.queue_message("withdraw", [image])
     assert agent.unqueue("withdraw")  # an image was never handed to the live transport
     assert agent.take_pending() == []
+
+
+def test_live_steer_tracks_early_pending_accepted_and_failed_unqueue_states(tmp_path, monkeypatch):
+    import types
+    from freehand.runtime import providers
+
+    h = make_session(tmp_path, "https://api.openai.com/v1", model="gpt-6.3-astra", mid_turn_steering=True)
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.steerable = True
+    observed = []
+    agent.observer = lambda kind, data: observed.append((kind, data))
+    results = {}
+
+    class ScriptedWS:
+        def __init__(self, script):
+            self.script = list(script)
+            self.sent = []
+            self.idx = 0
+
+        def send_json(self, obj):
+            self.sent.append(obj)
+
+        def recv_json(self):
+            step = self.script[self.idx]
+            self.idx += 1
+            return step(self) if callable(step) else step
+
+        def close(self):
+            pass
+
+    def step1_before_created(_ws):
+        agent.queue_message("early-msg")
+        results["early_in_flight"] = agent.steer_in_flight()
+        results["early_unqueue"] = agent.unqueue("early-msg")
+        return {"type": "response.created", "response": {"id": "resp_1"}}
+
+    def step2_after_created(_ws):
+        agent.queue_message("fail-msg")
+        results["fail_pending"] = agent.steer_in_flight()
+        results["fail_unqueue_while_pending"] = agent.unqueue("fail-msg")
+        return {"type": "response.steer.failed"}
+
+    def step3_after_failed(_ws):
+        results["after_fail_in_flight"] = agent.steer_in_flight()
+        results["after_fail_unqueue"] = agent.unqueue("fail-msg")
+        agent.queue_message("good-msg")
+        results["good_pending"] = agent.steer_in_flight()
+        return {"type": "response.steer.accepted"}
+
+    def step4_after_accepted(_ws):
+        results["good_accepted"] = agent.steer_in_flight()
+        results["good_unqueue_blocked"] = agent.unqueue("good-msg")
+        with agent._inbox_lock:
+            agent._inbox.append(("good-msg", []))
+        results["dup_unqueue_allowed"] = agent.unqueue("good-msg")
+        return {"type": "response.incomplete", "response": {"id": "resp_1", "status": "incomplete", "output": []}}
+
+    def step5_continuation(_ws):
+        return {"type": "response.created", "response": {"id": "resp_2"}}
+
+    def step6_done(_ws):
+        results["continuation_in_flight"] = agent.steer_in_flight()
+        results["continuation_unqueue_blocked"] = agent.unqueue("good-msg")
+        return {
+            "type": "response.completed",
+            "response": {"id": "resp_2", "status": "completed", "output": [say("Done.")]},
+        }
+
+    ws = ScriptedWS([
+        step1_before_created,
+        step2_after_created,
+        step3_after_failed,
+        step4_after_accepted,
+        step5_continuation,
+        step6_done,
+    ])
+    fake_wsmod = types.SimpleNamespace(WebSocket=lambda *a, **kw: ws, Closed=RuntimeError)
+    monkeypatch.setattr(providers, "_wsclient", lambda: fake_wsmod)
+
+    out = providers.Responses().send_ws(
+        agent, "https://api.openai.com/v1/responses", {}, {"model": "gpt-6.3-astra", "input": []}
+    )
+    assert results == {
+        "early_in_flight": ([], []),
+        "early_unqueue": True,
+        "fail_pending": (["fail-msg"], []),
+        "fail_unqueue_while_pending": False,
+        "after_fail_in_flight": ([], []),
+        "after_fail_unqueue": True,
+        "good_pending": (["good-msg"], []),
+        "good_accepted": ([], ["good-msg"]),
+        "good_unqueue_blocked": False,
+        "dup_unqueue_allowed": True,
+        "continuation_in_flight": ([], ["good-msg"]),
+        "continuation_unqueue_blocked": False,
+    }
+    assert out["_steered"] == ["good-msg"]
+    assert sum(1 for k, _ in observed if k == "queue_state") == 3
+    assert agent._steer is None and agent._cancel_steer is None and agent._steer_in_flight is None
+
+
+def test_controller_state_exposes_steer_status_in_fifo_order(tmp_path):
+    from freehand import control
+
+    h = make_session(tmp_path, "http://unused.invalid/v1")
+    ctrl = control.Controller(h, tmp_path)
+    events = []
+    ctrl.listeners.append(events.append)
+    ctrl.waiting = [
+        {"id": "1", "text": "same", "mode": "steer", "images": []},
+        {"id": "2", "text": "same", "mode": "steer", "images": []},
+        {"id": "3", "text": "later", "mode": "queue", "images": []},
+    ]
+    ctrl.agent._steer_in_flight = lambda: (["same"], [])
+    qm = ctrl.state()["queued_messages"]
+    assert qm[0].get("steer_status") == "pending"
+    assert "steer_status" not in qm[1]
+    assert "steer_status" not in qm[2]
+    ctrl.agent._steer_in_flight = lambda: ([], ["same"])
+    ctrl.observe("queue_state", {})
+    assert any(ev.get("type") == "queue_changed"
+               and ev["state"]["queued_messages"][0].get("steer_status") == "accepted" for ev in events)

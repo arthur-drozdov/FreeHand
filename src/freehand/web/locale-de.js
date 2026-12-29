@@ -1896,4 +1896,21 @@ export default {
   "Remove worktree?": "Worktree entfernen?",
   "Remove skill?": "Skill entfernen?",
   "restored": "Wiederhergestellt",
+  "Send now": "Jetzt senden",
+  "Queue": "Einreihen",
+  "Queued": "Eingereiht",
+  "Sending…": "Wird gesendet…",
+  "Steering": "Steuert",
+  "Already sent to the model": "Bereits an das Modell gesendet",
+  "Stop the current turn and send this message now": "Aktuellen Durchgang stoppen und diese Nachricht jetzt senden",
+  "Queue for after this turn": "Für die Zeit nach diesem Durchgang einreihen",
+  "Queued for after this turn — click to send sooner":
+    "Für nach diesem Durchgang eingereiht — klicken, um früher zu senden",
+  "Sent to the running model call": "An den laufenden Modellaufruf gesendet",
+  "Accepted by the model mid-turn — it is reading this now":
+    "Vom Modell mitten im Durchgang angenommen — es liest dies jetzt",
+  "Sending to the model": "Wird an das Modell gesendet",
+  "Steering the model now": "Steuert das Modell jetzt",
+  "Timed out waiting for the current turn to stop.":
+    "Zeitüberschreitung beim Warten auf das Stoppen des aktuellen Durchgangs.",
 };

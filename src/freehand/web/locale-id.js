@@ -1866,4 +1866,20 @@ export default {
   "Remove worktree?": "Hapus pohon kerja?",
   "Remove skill?": "Hapus keterampilan?",
   "restored": "Dipulihkan",
+  "Send now": "Kirim sekarang",
+  "Queue": "Antrekan",
+  "Queued": "Dalam antrean",
+  "Sending…": "Mengirim…",
+  "Steering": "Mengarahkan",
+  "Already sent to the model": "Sudah dikirim ke model",
+  "Stop the current turn and send this message now": "Hentikan giliran saat ini dan kirim pesan ini sekarang",
+  "Queue for after this turn": "Antrekan untuk setelah giliran ini",
+  "Queued for after this turn — click to send sooner":
+    "Diantrekan untuk setelah giliran ini — klik untuk mengirim lebih cepat",
+  "Sent to the running model call": "Dikirim ke panggilan model yang sedang berjalan",
+  "Accepted by the model mid-turn — it is reading this now":
+    "Diterima oleh model di tengah giliran — sedang dibaca sekarang",
+  "Sending to the model": "Mengirim ke model",
+  "Steering the model now": "Sedang mengarahkan model",
+  "Timed out waiting for the current turn to stop.": "Waktu habis menunggu giliran saat ini berhenti.",
 };
