@@ -1624,4 +1624,5 @@ export default {
   "Remove worktree?": "移除工作樹？",
   "Remove skill?": "移除技能？",
   "restored": "已還原",
+  "Web UI updated": "介面已更新",
 };

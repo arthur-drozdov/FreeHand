@@ -1864,4 +1864,5 @@ export default {
   "Remove worktree?": "Видалити робоче дерево?",
   "Remove skill?": "Видалити навичку?",
   "restored": "Відновлено",
+  "Web UI updated": "Вебінтерфейс оновлено",
 };

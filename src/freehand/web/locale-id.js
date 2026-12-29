@@ -1866,4 +1866,5 @@ export default {
   "Remove worktree?": "Hapus pohon kerja?",
   "Remove skill?": "Hapus keterampilan?",
   "restored": "Dipulihkan",
+  "Web UI updated": "Antarmuka web diperbarui",
 };

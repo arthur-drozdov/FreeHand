@@ -1684,4 +1684,5 @@ export default {
   "Remove worktree?": "작업 트리를 삭제할까요?",
   "Remove skill?": "스킬을 삭제할까요?",
   "restored": "복원됨",
+  "Web UI updated": "웹 UI가 업데이트되었습니다",
 };

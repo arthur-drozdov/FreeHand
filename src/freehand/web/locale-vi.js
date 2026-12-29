@@ -1846,4 +1846,5 @@ export default {
   "Remove worktree?": "Xóa cây làm việc?",
   "Remove skill?": "Xóa kỹ năng?",
   "restored": "Đã khôi phục",
+  "Web UI updated": "Giao diện web đã cập nhật",
 };

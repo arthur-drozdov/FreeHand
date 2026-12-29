@@ -1680,4 +1680,5 @@ export default {
   "Remove worktree?": "ワークツリーを削除しますか？",
   "Remove skill?": "スキルを削除しますか？",
   "restored": "復元しました",
+  "Web UI updated": "Web UI を更新しました",
 };

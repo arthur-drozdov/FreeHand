@@ -8181,7 +8181,56 @@ window.addEventListener("hashchange", () => {
   else if (!id && view.session) clearSession();
 });
 
+function hotReloadCSS(stamp) {
+  for (const oldLink of [...document.querySelectorAll('link[rel="stylesheet"]')]) {
+    const href = oldLink.getAttribute("href");
+    if (!href || !href.startsWith("/")) continue;
+    const base = href.split("?")[0];
+    const fresh = oldLink.cloneNode(false);
+    fresh.setAttribute("href", `${base}?v=${encodeURIComponent(stamp)}`);
+    fresh.addEventListener("load", () => oldLink.remove(), { once: true });
+    fresh.addEventListener("error", () => fresh.remove(), { once: true });
+    oldLink.after(fresh);
+  }
+}
+
+function startLiveReload() {
+  let prev = null, reloading = false, inflight = false;
+  async function check() {
+    if (reloading || inflight || document.hidden || view.sending) return;
+    inflight = true;
+    try {
+      const res = await fetch("/api/ui-stamp", { headers: authHeaders(), cache: "no-store" });
+      if (!res.ok) return;
+      const cur = await res.json();
+      if (!cur?.live_reload) return;
+      if (!prev) { prev = cur; return; }
+      if (cur.app && prev.app && cur.app !== prev.app) {
+        prev = cur;
+        if (dialog?.open) {
+          toast("Web UI updated", ["Reload", () => { keepDraft(); window.freehandStorage?.flush?.(); location.reload(); }]);
+          return;
+        }
+        reloading = true;
+        keepDraft();
+        window.freehandStorage?.flush?.();
+        location.reload();
+        return;
+      }
+      if (cur.css && prev.css && cur.css !== prev.css) {
+        prev = cur;
+        hotReloadCSS(cur.css);
+      }
+    } catch { /* backend restarting or offline */ }
+    finally { inflight = false; }
+  }
+  void check();
+  setInterval(() => { if (prev?.live_reload) void check(); }, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && prev?.live_reload) void check(); });
+}
+
 (async function start() {
+  startLiveReload();
   const initialLoad = sessionLoad;
   const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
   try {

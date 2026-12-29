@@ -1323,6 +1323,7 @@
     "Workbench": "工作台",
     "Worked": "已完成",
     "Worked for $1": "已工作 $1",
+    "Web UI updated": "界面已更新",
     "Working": "工作中",
     "Working files": "工作文件",
     "Working in another Freehand window or terminal: followed here as it goes": "正在另一个 Freehand 窗口或终端中工作：这里同步显示",

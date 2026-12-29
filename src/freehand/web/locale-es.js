@@ -1877,4 +1877,5 @@ export default {
   "Remove worktree?": "¿Eliminar el árbol de trabajo?",
   "Remove skill?": "¿Eliminar la habilidad?",
   "restored": "Restaurado",
+  "Web UI updated": "Interfaz web actualizada",
 };

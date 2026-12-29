@@ -18,6 +18,7 @@ import base64
 import binascii
 import csv
 import io
+import hashlib
 import hmac
 import json
 import os
@@ -48,12 +49,68 @@ from freehand.runtime.agent import Resume, plan_signs
 WEB = Path(__file__).resolve().parent / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
-# every file of the page, by the address it is asked for at, read once: the page a server hands out is the one it
-# was started with, so an update on disk does not pair a new page with the old API until the server restarts
+# every file of the page, by the address it is asked for at, read once by default: the page a server hands out is the
+# one it was started with, so an update on disk does not pair a new page with the old API until the server restarts.
+# Set FREEHAND_WEB_LIVE_RELOAD=1 to serve web/ assets live from disk (with mtime caching) without restarting active turns.
 STATIC = {"/" + ("" if p.name == "index.html" else p.name): (p.read_bytes(), TYPES[p.suffix])
           for p in sorted(WEB.iterdir()) if p.suffix in TYPES and not p.name.startswith("locale-")}
 # Snapshot these too, but keep only the compressed bytes for languages most sessions will never ask for.
 LANGUAGE_PACKS = {"/" + p.name: zlib.compress(p.read_bytes(), 1) for p in WEB.glob("locale-*.js")}
+_LIVE_CACHE: dict[str, tuple[int, int, bytes]] = {}
+_LIVE_LOCK = threading.Lock()
+
+
+def live_reload_enabled() -> bool:
+    return os.environ.get("FREEHAND_WEB_LIVE_RELOAD", "").strip().lower() in ("1", "true", "yes")
+
+
+def static_asset(url_path: str) -> tuple[bytes, str] | None:
+    if not live_reload_enabled():
+        if url_path in LANGUAGE_PACKS:
+            return zlib.decompress(LANGUAGE_PACKS[url_path]), TYPES[".js"]
+        return STATIC.get(url_path)
+    name = "index.html" if url_path == "/" else url_path[1:] if url_path.startswith("/") else ""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    path = WEB / name
+    kind = TYPES.get(path.suffix)
+    if not kind:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    with _LIVE_LOCK:
+        cached = _LIVE_CACHE.get(name)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], kind
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    with _LIVE_LOCK:
+        _LIVE_CACHE[name] = (st.st_mtime_ns, st.st_size, data)
+    return data, kind
+
+
+def ui_stamp() -> dict[str, Any]:
+    if not live_reload_enabled():
+        return {"live_reload": False}
+    css_h, app_h = hashlib.sha256(), hashlib.sha256()
+    try:
+        entries = sorted(WEB.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {"live_reload": True, "css": "", "app": ""}
+    for p in entries:
+        if p.suffix not in TYPES:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        target = css_h if p.suffix == ".css" else app_h
+        target.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+    return {"live_reload": True, "css": css_h.hexdigest()[:16], "app": app_h.hexdigest()[:16]}
 
 
 def themed(page: bytes) -> bytes:
@@ -1055,24 +1112,24 @@ class Handler(BaseHTTPRequestHandler):
                                                     "Content-Security-Policy": "sandbox; default-src 'none'; "
                                                                                "style-src 'unsafe-inline'"})
             return
-        if url.path in STATIC or url.path in LANGUAGE_PACKS:
+        asset = static_asset(url.path)
+        if asset is not None:
             if url.path == "/" and "token" in query:
                 ok = hmac.compare_digest(query["token"].encode(), self.hub.token.encode())
                 if not ok:
                     self.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
                     return
-            if url.path in LANGUAGE_PACKS:
-                data, kind = zlib.decompress(LANGUAGE_PACKS[url.path]), TYPES[".js"]
-            else:
-                data, kind = STATIC[url.path]
+            data, kind = asset
             if url.path == "/":
                 data = themed(data)
-            self.reply(200, data, kind, {
+            headers = {
                 "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
                                            # site icons of web links in replies (md.js `webIcon`)
                                            "https://www.google.com https://*.gstatic.com; "
                                            "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
-                                           "frame-ancestors 'none'"})
+                                           "frame-ancestors 'none'",
+            }
+            self.reply(200, data, kind, headers)
             return
         if not self.allowed(changing=False, query=query, path=url.path):
             self.reply(403, b"Open Freehand with the address `freehand web` printed; this one carries no sign-in.\n",
@@ -1116,6 +1173,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(413, "PDF is too large.")
             self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
+        elif parts == ["api", "ui-stamp"]:
+            self.json(ui_stamp())
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})

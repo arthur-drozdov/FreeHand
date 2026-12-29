@@ -1896,4 +1896,5 @@ export default {
   "Remove worktree?": "Worktree entfernen?",
   "Remove skill?": "Skill entfernen?",
   "restored": "Wiederhergestellt",
+  "Web UI updated": "Weboberfläche aktualisiert",
 };

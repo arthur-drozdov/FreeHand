@@ -1851,4 +1851,5 @@ export default {
   "Remove worktree?": "Çalışma ağacı kaldırılsın mı?",
   "Remove skill?": "Beceri kaldırılsın mı?",
   "restored": "Geri yüklendi",
+  "Web UI updated": "Web arayüzü güncellendi",
 };

@@ -1867,4 +1867,5 @@ export default {
   "Remove worktree?": "Usunąć drzewo robocze?",
   "Remove skill?": "Usunąć umiejętność?",
   "restored": "Przywrócono",
+  "Web UI updated": "Zaktualizowano interfejs WWW",
 };

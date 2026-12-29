@@ -1902,4 +1902,5 @@ export default {
   "Remove worktree?": "Rimuovere l’albero di lavoro?",
   "Remove skill?": "Rimuovere la competenza?",
   "restored": "Ripristinato",
+  "Web UI updated": "Interfaccia web aggiornata",
 };
