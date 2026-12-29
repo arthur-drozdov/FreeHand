@@ -48,6 +48,7 @@ except ImportError:                    # run as a script (container mode)
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
+ANTIGRAVITY = "antigravity"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -1874,11 +1875,70 @@ class Copilot(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+class Antigravity(Chat):
+    """Editable Chat history backed by Google Antigravity CLI (`agy acp`) with Freehand-owned MCP tools."""
+
+    name = ANTIGRAVITY
+    api_base = "https://antigravity.google"
+    api_key_env = None
+
+    def __init__(self) -> None:
+        self.bridge = None
+
+    def close(self) -> None:
+        if self.bridge is not None:
+            self.bridge.close()
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        try:
+            from . import agy, copilot
+        except ImportError:
+            import agy
+            import copilot
+        cfg = agent.cfg
+        if not agy.valid(cfg):
+            raise HTTPStatusError(400, agy.CONFIG_ERROR)
+        if self.bridge is None:
+            self.bridge = agy.Bridge()
+        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
+                "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
+        if cfg.get("max_output_tokens"):
+            body["max_output_tokens"] = cfg["max_output_tokens"]
+        agent.sending(body, "items")
+        agent._last_transport = "antigravity-acp"
+        # The bridge polls _check_cancel and can interrupt the ACP turn without closing its warm subprocess.
+
+        def notify(message: dict[str, Any]) -> None:
+            if message.get("event"):
+                agent._response_started = True
+                agent._on_stream(message["event"], message.get("data") or {})
+        try:
+            result = self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
+                                         check=agent._check_cancel)
+            agent._on_stream("response.output_item.done", {})
+            agent._on_stream("response.completed", {})
+            u = result.get("usage") or {}
+            read = int(u.get("cache_read_input_tokens") or 0)
+            written = int(u.get("cache_creation_input_tokens") or 0)
+            result["usage"] = {
+                "input_tokens": int(u.get("input_tokens") or 0) + read + written,
+                "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+                "output_tokens": int(u.get("output_tokens") or 0),
+                "output_tokens_details": {"reasoning_tokens": int(u.get("reasoning_tokens") or 0)},
+            }
+            return result
+        except copilot.CopilotError as exc:
+            agent._check_cancel()
+            # The request layer already retries 5xx. Only upstream advice should trigger a second retry budget.
+            raise HTTPStatusError(exc.status, str(exc)) from None
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, ANTIGRAVITY: Antigravity}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
+FORMAT_NAMES = {ANTIGRAVITY: "Google Antigravity", RESPONSES: "OpenAI Responses",
+                ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -2090,9 +2150,9 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     if src == dst and src in PROVIDERS:
         return items
     to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
+               CHAT: chat_to_responses, COPILOT: chat_to_responses, ANTIGRAVITY: chat_to_responses}.get(src)
     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
+                 CHAT: responses_to_chat, COPILOT: responses_to_chat, ANTIGRAVITY: responses_to_chat}.get(dst)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

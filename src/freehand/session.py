@@ -25,7 +25,7 @@ from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_p
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+                  providers.COPILOT: "auto", providers.ANTIGRAVITY: "gemini-4-neon"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -129,7 +129,9 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "claude-sonnet-5": 1000000, "claude-haiku-5-5": 1000000, "claude-haiku-4-5": 200000,
                    "claude-sonnet-4-5": 200000, "claude-opus-4-5": 200000,
                    # Mainstream third-party models when GET /models omits a context window.
-                   "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "gemini-4-carbon": 1048576,
+                   "gemini-4-neon": 1048576, "gemini-helium": 1048576, "gemini-4-hydrogen": 1048576,
+                   "gemini-4-carbon": 1048576, "gemini-pro-orchestrator-neon": 1048576,
+                   "gemini-pro-orchestrator": 1048576,
                    "gemini-4-argon": 1048576, "gemini-3.8-flash": 1048576, "gemini-3.1-pro-preview": 1048576,
                    "gemini-2.5-pro": 1048576, "gemini-2.5-flash": 1048576,
                    "deepseek-v4-pro": 1048576, "deepseek-v4.1-flash": 1048576, "deepseek-v4-flash": 1048576,
@@ -311,6 +313,9 @@ def model_efforts(config: dict[str, Any], model: str | None = None, *,
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say).
     *synced* is synced_efforts() read beforehand."""
     name = str(model if model is not None else config.get("model") or "")
+    if config.get("provider") == providers.ANTIGRAVITY:
+        from freehand.runtime import agy
+        return agy.efforts(name)
     cached = synced_efforts() if synced is None else synced
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -543,6 +548,9 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
+    if name == providers.ANTIGRAVITY:
+        from freehand.runtime import agy
+        return agy.problem(cfg)
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():

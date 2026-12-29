@@ -183,6 +183,13 @@ def ready() -> bool:
 
 
 class Bridge:
+    module = "freehand.copilot_bridge"
+    label = "Copilot"
+    install = INSTALL
+    supports_interrupt = False
+    default_error_status = 400
+    idle_seconds: float | None = None
+
     def __init__(self) -> None:
         self.process: Any = None
         self.events: Any = queue.Queue()
@@ -190,17 +197,15 @@ class Bridge:
         self.identity: Any = None
         self.idle: Any = None
 
-    def start(self) -> None:
+    def account_identity(self) -> Any:
         try:
             metadata = (auth.home() / "copilot-status.json").stat()
             identity = (metadata.st_ino, metadata.st_mtime_ns)
         except OSError:
             identity = None
-        if self.process is not None:
-            if self.process.poll() is None and self.identity == identity:
-                return
-            self.close()
-        self.identity = identity
+        return identity
+
+    def launch(self) -> tuple[str, dict[str, str]]:
         if not available():
             raise CopilotError(install_hint())
         env = child_env()
@@ -211,16 +216,26 @@ class Bridge:
         python = interpreter()
         if not python and getattr(sys, "frozen", False):     # it went away since available() looked
             raise CopilotError(install_hint())
-        python = python or sys.executable
+        return python or sys.executable, env
+
+    def start(self) -> None:
+        identity = self.account_identity()
+        if self.process is not None:
+            if self.process.poll() is None and self.identity == identity:
+                return
+            self.close()
+        self.identity = identity
+        python, env = self.launch()
         # -I: a found installation must import its own Freehand, not whatever the project folder or PYTHONPATH holds.
-        found = getattr(sys, "frozen", False) and not env.get("FREEHAND_COPILOT_PYTHON")
+        found = (self.module == "freehand.copilot_bridge"
+                 and getattr(sys, "frozen", False) and not env.get("FREEHAND_COPILOT_PYTHON"))
         try:
-            command = pylaunch.module_command("freehand.copilot_bridge", python=python)
+            command = pylaunch.module_command(self.module, python=python)
             command[1:1] = (["-I"] if found else []) + ["-u"]
             proc = osutil.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True, encoding="utf-8", env=pylaunch.child_env(env))
+                                text=True, encoding="utf-8", env={**pylaunch.child_env(env), "PYTHONUNBUFFERED": "1"})
         except OSError:
-            raise CopilotError("Could not start the Copilot SDK adapter. " + INSTALL) from None
+            raise CopilotError(f"Could not start the {self.label} SDK adapter. " + self.install) from None
         self.process = proc
         atexit.register(self.close)
         events: Any = queue.Queue()
@@ -232,14 +247,14 @@ class Bridge:
                     try:
                         message = json.loads(line)
                     except ValueError:
-                        events.put({"error": "The Copilot adapter sent an invalid response."})
+                        events.put({"error": f"The {self.label} adapter sent an invalid response."})
                         return
                     events.put(message)
             except (OSError, ValueError):
                 pass
             finally:
-                events.put({"error": "The Copilot adapter stopped. Check its installation. " + INSTALL})
-        threading.Thread(target=read, name="freehand-copilot", daemon=True).start()
+                events.put({"error": f"The {self.label} adapter stopped. Check its installation. " + self.install})
+        threading.Thread(target=read, name=f"freehand-{self.label.lower()}", daemon=True).start()
 
     def request(self, operation: str, data: dict[str, Any] | None = None, *, timeout: float = 300,
                 notify: Callable[[dict[str, Any]], Any] | None = None,
@@ -248,6 +263,8 @@ class Bridge:
             if self.idle:
                 self.idle.cancel()
             self.start()
+            cancelled = False
+            write_done = threading.Event()
             try:
                 proc, events = self.process, self.events
                 payload = json.dumps({"operation": operation, **(data or {})}) + "\n"
@@ -257,36 +274,84 @@ class Bridge:
                         proc.stdin.write(payload)
                         proc.stdin.flush()
                     except (OSError, ValueError):
-                        events.put({"error": "Could not send the request to the Copilot adapter."})
-                # Large editable transcripts must remain cancellable while the SDK is starting or busy.
-                threading.Thread(target=write, name="freehand-copilot-write", daemon=True).start()
+                        events.put({"error": f"Could not send the request to the {self.label} adapter."})
+                    finally:
+                        write_done.set()
+                # Large editable transcripts must remain cancellable while the adapter is starting or busy.
+                threading.Thread(target=write, name=f"freehand-{self.label.lower()}-write", daemon=True).start()
                 deadline = time.monotonic() + timeout
                 while True:
                     if check:
-                        check()
+                        try:
+                            check()
+                        except BaseException:
+                            cancelled = True
+                            raise
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise CopilotError("Copilot timed out; retry or check your connection.", 408)
+                        raise CopilotError(f"{self.label} timed out; retry or check your connection.", 408)
                     try:
                         message = self.events.get(timeout=min(remaining, 0.1))
                     except queue.Empty:
                         continue
                     if not isinstance(message, dict):
-                        raise CopilotError("The Copilot adapter sent an invalid response.")
+                        raise CopilotError(f"The {self.label} adapter sent an invalid response.")
                     if "error" in message:
-                        raise CopilotError(str(message["error"]), int(message.get("status") or 400))
+                        status = int(message.get("status") or self.default_error_status)
+                        raise CopilotError(str(message["error"]), status)
                     if "result" in message:
-                        self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
+                        self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
                         self.idle.daemon = True
                         self.idle.start()
                         return message["result"]
                     if operation == "call":
                         deadline = time.monotonic() + timeout
                     if notify:
-                        notify(message)
+                        try:
+                            notify(message)
+                        except BaseException as exc:
+                            if check:
+                                try:
+                                    check()
+                                except BaseException:
+                                    cancelled = True
+                            elif isinstance(exc, KeyboardInterrupt):
+                                cancelled = True
+                            raise
             except BaseException:
+                if cancelled and operation == "call" and self.supports_interrupt and self._interrupt(write_done):
+                    self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
+                    self.idle.daemon = True
+                    self.idle.start()
+                    raise
                 self.close()
                 raise
+
+    def _interrupt(self, write_done: threading.Event) -> bool:
+        proc, events = self.process, self.events
+        if proc is None or proc.poll() is not None or not write_done.wait(timeout=1.5):
+            return False
+        try:
+            proc.stdin.write(json.dumps({"operation": "interrupt"}) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        deadline = time.monotonic() + 5.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                msg = events.get(timeout=min(remaining, 0.1))
+            except queue.Empty:
+                if proc.poll() is not None:
+                    return False
+                continue
+            if isinstance(msg, dict):
+                if msg.get("interrupted"):
+                    return True
+                if "error" in msg:
+                    return False
 
     def _idle_close(self) -> None:
         if self.lock.acquire(blocking=False):

@@ -28,6 +28,8 @@ def config_of(settings: dict) -> dict:
 
 
 def label(config: dict) -> str:
+    if config.get("provider") == providers.ANTIGRAVITY:
+        return "Google Antigravity"
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
     if config.get("gateway"):
@@ -99,6 +101,9 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
 
 def credential(config: dict) -> dict:
     prov = providers.get(config.get("provider") or providers.RESPONSES)
+    if prov.name == providers.ANTIGRAVITY:
+        from freehand.runtime import agy
+        return {"source": "Antigravity CLI", "variable": "", "ready": not agy.problem(config), "saved": False}
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
@@ -171,6 +176,9 @@ def validate(config: Any) -> dict:
     config.setdefault("provider", providers.RESPONSES)
     require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
             "Anthropic Messages currently requires an API key; use an API-key connection.")
+    if config["provider"] == providers.ANTIGRAVITY:
+        from freehand.runtime import agy
+        require(agy.valid(config), agy.CONFIG_ERROR)
     if config["provider"] == providers.COPILOT:
         require(config.get("auth") in (None, "auto") and not config.get("gateway")
                 and not config.get("request_extra") and not config.get("max_output_tokens")
@@ -272,6 +280,8 @@ def mutate(request: dict) -> dict:
                 name = profiles[cid]["name"]
                 changes = {k: v for k, v in preset.items() if current.get(k) == config.get(k)}
                 config = validate({**current, **changes})
+            require(not (key or request.get("remove_key")) or config["provider"] != providers.ANTIGRAVITY,
+                    "Use Google Antigravity sign-in (`agy login`) instead of saving an API key.")
             require(not (key or request.get("remove_key")) or config["provider"] != providers.COPILOT,
                     "Use GitHub Copilot sign-in instead of saving an API key.")
             if cid == data["active_connection"] or request.get("default") is True:
@@ -282,7 +292,8 @@ def mutate(request: dict) -> dict:
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
             # signed by a sign-in, Copilot's or Google's, take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] != providers.COPILOT and config.get("auth") != "google"):
+                    and config["provider"] not in (providers.COPILOT, providers.ANTIGRAVITY)
+                    and config.get("auth") != "google"):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)
             check_required = (previous is None or identity(previous["config"]) != identity(config)
