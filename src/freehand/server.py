@@ -70,7 +70,7 @@ def themed(page: bytes) -> bytes:
 
 PING_S = 15.0                  # a comment line this often keeps an idle event stream open through proxies and sleeps
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
-TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
+TICKET_ROUTES = frozenset({"images", "queued-images", "viewed-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
 IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
@@ -1167,12 +1167,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
-        elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
+        elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images", "viewed-images"):
             if not PICTURE.fullmatch(parts[4]):
                 raise ApiError(404, "No such image.")
             folder = hub.controller(parts[2]).dir
             if parts[3] == "queued-images":
                 folder = folder / ".state" / "queue"
+            elif parts[3] == "viewed-images":
+                folder = folder / ".state" / "viewed"
             path = folder / "images" / parts[4]
             if not path.is_file():
                 raise ApiError(404, "No such image.")

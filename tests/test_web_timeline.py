@@ -489,3 +489,44 @@ def test_old_search_finishing_after_navigation_keeps_the_new_match_count(page):
         page.eval("fetch = originalFetch; release(); pending")
     assert page.eval("$('findcount').textContent") == "1 of 1"
     assert page.eval("finder.ranges.map(r => r.toString())") == ["Question 0"]
+
+
+def test_viewed_images_render_collapsible_gallery_and_open_lightbox(page):
+    import base64
+    from freehand.runtime import agent as rt_agent
+
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    )
+    d = session.create(None, interactive=True)
+    names = rt_agent.store_viewed_images(d, ["data:image/png;base64," + base64.b64encode(png).decode()])
+    (d / "log").mkdir(exist_ok=True)
+    events = [
+        {"kind": "user", "text": "Inspect the screenshot", "ts": 1.0},
+        {
+            "kind": "transcript_edit",
+            "when": "mid-turn",
+            "items_before": 1,
+            "items_after": 2,
+            "viewed": [{"kb": 1, "w": 1, "h": 1}],
+            "viewed_pictures": names,
+            "ts": 2.0,
+        },
+        {"kind": "assistant", "text": "Looks good.", "ts": 3.0},
+        {"kind": "turn_end", "turn": 1, "status": "replied", "summary": "", "ts": 3.1},
+    ]
+    (d / "log" / "journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    page.eval(f'openSession({json.dumps(d.name)}).then(() => true)')
+    # Work folding puts the viewed-image row inside the turn's work details; unfold it to inspect the gallery.
+    page.eval("document.querySelectorAll('#log details.turn').forEach(d => d.open = true)")
+    assert page.eval("Boolean(document.querySelector('#log details.note.viewed'))")
+    assert not page.eval("document.querySelector('#log details.note.viewed').open")
+    page.eval("document.querySelector('#log details.note.viewed > summary').click()")
+    assert page.eval("document.querySelector('#log details.note.viewed').open")
+    page.wait_for("document.querySelector('#log details.note.viewed .pics img')?.complete")
+    assert page.eval("document.querySelector('#log details.note.viewed .pics img').naturalWidth") == 1
+    page.eval("document.querySelector('#log details.note.viewed .pics img').click()")
+    page.wait_for("dialog.open && Boolean(document.querySelector('[aria-label=\"Image preview\"] img'))")
+    assert "/viewed-images/0001.png" in page.eval("document.querySelector('[aria-label=\"Image preview\"] img').src")
+    e2e._press(page, "Escape", 27)
+    page.wait_for("!dialog.open")

@@ -2201,7 +2201,24 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       if (ev.viewed) {
-        add(el("div", "note viewed", `The model looked at ${ev.note}`));
+        const pics = ev.viewed_pictures || [];
+        if (pics.length && view.session) {
+          const box = el("details", "note viewed");
+          box.append(el("summary", "", `The model looked at ${ev.note}`));
+          const gallery = el("div", "pics");
+          for (const name of pics) {
+            const img = el("img");
+            img.src = authURL(`/api/sessions/${view.session}/viewed-images/${name}`);
+            img.alt = "viewed image";
+            img.loading = "lazy";
+            gallery.append(img);
+          }
+          gallery.addEventListener("click", viewPicture);
+          box.append(gallery);
+          add(box);
+        } else {
+          add(el("div", "note viewed", `The model looked at ${ev.note}`));
+        }
       } else {
         const line = ev.you ? contextLine("You edited the context", ev.note)
           : contextLine("The model edited its context", ev.note, "own");

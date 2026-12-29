@@ -1088,6 +1088,17 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 @keyframes flow { from { background-position: 0% 0%; } to { background-position: 100% 100%; } }
 .turn.live > summary .shimmer { font-size: inherit; }
 .you .pics img { cursor: zoom-in; }
+details.note.viewed { margin: 4px 0; }
+details.note.viewed > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center;
+                                gap: 6px; color: var(--muted); }
+details.note.viewed > summary::-webkit-details-marker { display: none; }
+details.note.viewed > summary::after { content: "›"; color: var(--faint); transition: transform .12s; }
+details.note.viewed[open] > summary::after { transform: rotate(90deg); }
+details.note.viewed > summary:hover { color: var(--ink); }
+details.note.viewed .pics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+details.note.viewed .pics img { height: 96px; max-width: min(260px, 100%); object-fit: cover;
+                                object-position: top left; border-radius: 8px; border: 1px solid var(--hair);
+                                cursor: zoom-in; }
 /* Image previews must not inherit the ordinary dialog's fixed reading width. */
 dialog.picture { width: calc(100vw - 32px); height: calc(100dvh - 32px); max-width: none; max-height: none;
                  padding: 0; overflow: hidden; background: none; border: 0; border-radius: 0; box-shadow: none;

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, questions, session, ui
-from freehand.runtime import imagefiles, osutil
+from freehand.runtime import agent as rt_agent, imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -77,9 +77,98 @@ def clip(text: str, limit: int = OUTPUT_MAX) -> str:
     return text[: limit // 2] + f"\n… {len(text) - limit:,} characters …\n" + text[-limit // 2:]
 
 
+def _item_images(item: Any) -> list[tuple[str, dict[str, int]]]:
+    tokens: list[tuple[str, str]] = []
+    rt_agent._edit_tokens(item, tokens)
+    return [(d, rt_agent.image_size(d)) for k, d in tokens if k == "i"]
+
+
+def _resolve_viewed_pictures(d: Path, entry: dict[str, Any], cache: dict[str, Any]) -> list[str]:
+    """Return stored viewed-image filenames, lazily backfilling legacy sessions from transcript.json."""
+    existing = entry.get("viewed_pictures")
+    if existing:
+        return list(existing)
+    viewed = entry.get("viewed")
+    if not isinstance(viewed, list) or not viewed:
+        return []
+    folder = d / ".state" / "viewed"
+    img_dir = folder / "images"
+    index_path = folder / "backfill.json"
+    if "backfill" not in cache:
+        try:
+            loaded = json.loads(index_path.read_text(encoding="utf-8"))
+            cache["backfill"] = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            cache["backfill"] = {}
+    bf = cache["backfill"]
+    by_ts = bf.setdefault("by_ts", {})
+    by_sha = bf.setdefault("by_sha", {})
+    ts_key = str(entry.get("ts") or "")
+    if ts_key and ts_key in by_ts:
+        names = by_ts[ts_key]
+        if isinstance(names, list) and all((img_dir / n).is_file() for n in names):
+            return list(names)
+    if "transcript_items" not in cache:
+        try:
+            raw = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+            items = raw.get("items") if isinstance(raw, dict) else raw
+            cache["transcript_items"] = items if isinstance(items, list) else []
+        except (OSError, ValueError):
+            cache["transcript_items"] = []
+    items = cache["transcript_items"]
+    if not items:
+        return []
+    sig = [(v.get("kb"), v.get("w"), v.get("h")) for v in viewed if isinstance(v, dict)]
+    matched: list[str] = []
+    before, after = entry.get("before"), entry.get("after")
+    if isinstance(before, int) and isinstance(after, int) and 0 <= before < after <= len(items):
+        cand = [p for it in items[before:after] for p, _ in _item_images(it)]
+        cand_sig = [(s.get("kb"), s.get("w"), s.get("h")) for it in items[before:after] for _, s in _item_images(it)]
+        if cand and (cand_sig == sig or (len(cand) == len(viewed) and all(v.get("kb") == 0 for v in viewed))):
+            matched = cand
+    if not matched and sig and any(w or kb for kb, w, _ in sig):
+        if "item_imgs" not in cache:
+            cache["item_imgs"] = [_item_images(it) for it in items]
+        for imgs in cache["item_imgs"]:
+            if len(imgs) == len(sig) and [(s.get("kb"), s.get("w"), s.get("h")) for _, s in imgs] == sig:
+                matched = [p for p, _ in imgs]
+                break
+    if not matched:
+        return []
+    saved: list[str] = []
+    dirty = False
+    for payload in matched:
+        raw_bytes = rt_agent.decode_image_payload(payload)
+        if raw_bytes is None:
+            continue
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        name = by_sha.get(digest)
+        if name and (img_dir / name).is_file():
+            saved.append(name)
+            continue
+        try:
+            stored = export.store_image(folder, raw_bytes).name
+        except OSError:
+            continue
+        by_sha[digest] = stored
+        saved.append(stored)
+        dirty = True
+    if ts_key and saved:
+        by_ts[ts_key] = saved
+        dirty = True
+    if dirty:
+        try:
+            session._atomic_write_json(index_path, bf)
+        except OSError:
+            pass
+    return saved
+
+
 def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
     if data.get("viewed"):
-        return {"type": "context_edit", "viewed": True, "note": ui.viewed_note(data["viewed"])}
+        pics = list(data.get("viewed_pictures") or [])
+        return {"type": "context_edit", "viewed": True, "note": ui.viewed_note(data["viewed"]),
+                **({"viewed_pictures": pics} if pics else {})}
     before, after = data.get("tokens_before"), data.get("tokens_after_est")
     return {"type": "context_edit", "you": you, "note": ui.edit_note(data),
             "tokens_before": before, "tokens_after": after}
@@ -196,6 +285,7 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = first
+    viewed_cache: dict[str, Any] = {}
     for e in export.timeline(d, records, first, image_offset=image_offset):
         k = e["kind"]
         if k == "user":
@@ -214,8 +304,12 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
         elif k == "finish":
             out.append({"type": "finish", "summary": e["summary"], "at": e.get("ts")})
         elif k == "edit":
-            keys = ("tokens_before", "tokens_after_est", "before", "after", "viewed", "images_before", "images_after")
-            out.append(edit_event({key: e.get(key) for key in keys}, bool(e.get("you"))))
+            keys = ("tokens_before", "tokens_after_est", "before", "after", "viewed", "images_before",
+                    "images_after", "viewed_pictures")
+            data = {key: e.get(key) for key in keys}
+            if data.get("viewed") and not data.get("viewed_pictures"):
+                data["viewed_pictures"] = _resolve_viewed_pictures(d, e, viewed_cache)
+            out.append(edit_event(data, bool(e.get("you"))))
         elif k in ("compaction", "compaction_failed"):
             out.append({"type": "compaction", "note": ui.compaction_note(e)})
         elif k == "interrupt":

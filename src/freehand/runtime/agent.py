@@ -491,9 +491,9 @@ def _image_message(item: dict[str, Any]) -> bool:
     return any(k == "i" for k, _ in parts) and all(k in ("i", "t") for k, _ in parts)
 
 
-def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] | None:
-    """When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
-    images' sizes; None when it changed anything else. Short labels beside the images, a user message holding them,
+def viewed_image_payloads(before: list[Any], after: list[Any]) -> list[str] | None:
+    """When an edit only puts images into the transcript, the way the prompt tells the model to view one, the added
+    image payloads; None when it changed anything else. Short labels beside the images, a user message holding them,
     and images taken out at the same time (swapping a screenshot for a newer one) still count as viewing."""
     a: list[tuple[str, str]] = []
     b: list[tuple[str, str]] = []
@@ -514,7 +514,63 @@ def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] |
             return None
     if i < len(a) or label > VIEW_LABEL_CHARS:
         return None
-    return [image_size(d) for d in added]
+    return added
+
+
+def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] | None:
+    """When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
+    images' sizes; None when it changed anything else. Short labels beside the images, a user message holding them,
+    and images taken out at the same time (swapping a screenshot for a newer one) still count as viewing."""
+    added = viewed_image_payloads(before, after)
+    return [image_size(d) for d in added] if added else None
+
+
+def decode_image_payload(payload: str) -> bytes | None:
+    """Decode a data: URI or base64 image string into raw image bytes if it has a supported image signature."""
+    if not payload or payload.startswith(("http://", "https://")):
+        return None
+    if payload.startswith("data:"):
+        if "base64," not in payload:
+            return None
+        b64 = payload.split("base64,", 1)[1]
+    else:
+        b64 = payload
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except ValueError:
+        return None
+    if not raw or len(raw) > 16_000_000:
+        return None
+    return raw if image_mime(raw) in ("image/png", "image/jpeg", "image/gif", "image/webp") else None
+
+
+def store_viewed_images(session_dir: Path, payloads: list[str]) -> list[str]:
+    """Persist images viewed by the model under .state/viewed/images so user-image slots stay untouched."""
+    folder = session_dir / ".state" / "viewed" / "images"
+    exts = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+    saved: list[str] = []
+    for payload in payloads:
+        raw = decode_image_payload(payload)
+        if raw is None:
+            continue
+        ext = exts.get(image_mime(raw))
+        if not ext:
+            continue
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
+            while True:
+                dest = folder / f"{number:04d}{ext}"
+                try:
+                    with dest.open("xb") as stream:
+                        stream.write(raw)
+                    saved.append(dest.name)
+                    break
+                except FileExistsError:
+                    number += 1
+        except OSError:
+            continue
+    return saved
 
 
 def strip_image_parts(items: list[dict[str, Any]]) -> int:
@@ -1100,7 +1156,9 @@ class Agent:
             return
         before, bytes_before = self.saved_len, self.saved_bytes
         old = self.items[:before]
-        viewed = viewed_images(old, items) if when != "between turns" else None
+        payloads = viewed_image_payloads(old, items) if when != "between turns" else None
+        viewed = [image_size(d) for d in payloads] if payloads else None
+        viewed_pictures = store_viewed_images(self.h, payloads) if payloads else []
         extra = items[before:]
         append_view = (when == "mid-turn" and bool(extra) and items[:before] == old
                        and all(_image_message(item) for item in extra))
@@ -1121,12 +1179,13 @@ class Agent:
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
         t1, i0, i1 = estimate_tokens(t0, old, items)
         self.context_est = t1
+        vp_extra = {"viewed_pictures": viewed_pictures} if viewed_pictures else {}
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed)
+                     images_before=i0, images_after=i1, viewed=viewed, **vp_extra)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=bytes_before,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
-                     images_after=i1, viewed=viewed)
+                     images_after=i1, viewed=viewed, **vp_extra)
 
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
