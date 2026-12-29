@@ -1071,13 +1071,17 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 }
 /* the sidebar's dots: working, in the logo's colours flowing; finished while you were elsewhere, green */
 /* in the row's left margin, centred on the title, so the title does not move when it comes and goes */
-#sessions .row .dot { position: absolute; left: 8px; top: 50%; width: 9px; height: 9px; margin-top: -4.5px;
+#sessions .row .dot { position: absolute; left: 7.5px; top: 50%; width: 10px; height: 10px; margin-top: -5px;
                       border-radius: 50%; }
 #sessions > .row .dot { position: static; flex: none; align-self: center; margin-top: 0; }
 /* several of the logo's colours at once, flowing through the dot */
-#sessions .dot.working { background: linear-gradient(135deg, #ffc42e, #ff8a2a, #ff4a4a, #ff4d8d, #d43dd0, #7a4dff,
-                                                     #3a78ff, #22c3f3);
-                         background-size: 200% 200%; animation: flow 2.6s ease-in-out infinite alternate; }
+#sessions .dot.working, .side-head .dot.working, .proj-head .dot.working {
+  background: none;
+  border: 2px solid color-mix(in srgb, var(--violet) 22%, transparent);
+  border-top-color: var(--violet);
+  border-right-color: var(--pink);
+  animation: spin 0.9s linear infinite;
+}
 #sessions .dot.unread { background: var(--ok); }
 /* something left in its input: a pen where the dot would be */
 #sessions .row > .i.draft { position: absolute; left: 6px; top: 50%; width: 12px; height: 12px; margin-top: -6px;
@@ -1086,6 +1090,7 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 /* beside the heading when its rows are out of sight */
 .side-head .dot, .proj-head .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; margin: 0 4px 0 -1px; }
 @keyframes flow { from { background-position: 0% 0%; } to { background-position: 100% 100%; } }
+@keyframes spin { to { transform: rotate(360deg); } }
 .turn.live > summary .shimmer { font-size: inherit; }
 .you .pics img { cursor: zoom-in; }
 /* Image previews must not inherit the ordinary dialog's fixed reading width. */

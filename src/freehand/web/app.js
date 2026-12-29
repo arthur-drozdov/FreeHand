@@ -3347,14 +3347,14 @@ function drawProjectName() {
   if (label && place()) label.textContent = projectName(place());
 }
 
-// The tab's title: the session's, after a mark while a session works (● ) or one finished unseen (✓ ).
+// The tab's title: the session's, after a mark while a session works (⟳ ) or one finished unseen (● ).
 function drawTitle() {
   const st = view.state;
   const rows = sessionGroups(view.overview).flatMap((p) => p.sessions);
   // the open session by its live state: its row is only as fresh as the last overview
   const busy = atWork(st) || rows.some((r) => r.busy && r.id !== view.session);
   const unseen = rows.some(unreadRow);
-  document.title = (busy ? "● " : unseen ? "✓ " : "") + (st && st.title ? `${st.title} · Freehand` : "Freehand");
+  document.title = (busy ? "⟳ " : unseen ? "● " : "") + (st && st.title ? `${st.title} · Freehand` : "Freehand");
 }
 
 // The model and the effort of this session. Before there is one: those a session started here would get, or those

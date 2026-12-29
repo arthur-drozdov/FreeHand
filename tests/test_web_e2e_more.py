@@ -87,7 +87,7 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
         page.wait_for("view.state.elsewhere && document.body.innerText.includes('asked in the terminal')")
         assert page.eval("document.getElementById('composer').classList.contains('busy')")
         assert page.eval("Boolean(document.querySelector('.turn.live'))")              # Working, with its time
-        assert page.eval("document.title").startswith("● ")
+        assert page.eval("document.title").startswith("⟳ ")
         assert "another Freehand window or terminal" in page.eval("$('hint').textContent")
         send(page, "me too")
         page.wait_for("$('notice').textContent.includes('another Freehand window or terminal')")
@@ -95,7 +95,7 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
         page.wait_for(f"{IDLE} && document.body.innerText.includes('answered in the terminal')", timeout=20)
         page.wait_for("$('notice').hidden")                     # "send it once that turn is done": it is
         assert not page.eval("Boolean(document.querySelector('.turn.live'))")
-        assert not page.eval("document.title").startswith("● ")
+        assert not page.eval("document.title").startswith("⟳ ")
         assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)
@@ -119,16 +119,16 @@ def test_a_session_that_finishes_in_the_background_notifies_and_its_notification
         c.send("work on it")
         page.eval("document.hasFocus = () => false")             # the person is in another window
         page.eval("loadOverview()")
-        page.wait_for(f"view.busyIds.has({c.dir.name!r}) && document.title.startsWith('● ')")
+        page.wait_for(f"view.busyIds.has({c.dir.name!r}) && document.title.startsWith('⟳ ')")
         while hub.busy():
             time.sleep(0.1)
         page.eval("loadOverview()")
         page.wait_for("__notes.length === 1")
         assert page.eval("[__notes[0].title, __notes[0].body]") == ["work on it", "The model is done."]
-        assert page.eval("document.title").startswith("✓ ")                 # finished, not seen yet
+        assert page.eval("document.title").startswith("● ")                 # finished, not seen yet
         page.eval("__notes[0].onclick()")
         page.wait_for(f"view.session === {c.dir.name!r} && document.body.innerText.includes('done in the background')")
-        page.wait_for("!document.title.startsWith('✓ ')")
+        page.wait_for("!document.title.startsWith('● ')")
         assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)
