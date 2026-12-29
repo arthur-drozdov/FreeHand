@@ -264,7 +264,27 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def login_claude(default: bool) -> int:
+    """Verify the existing CLI login. Never ask for a token or start an alternative OAuth flow."""
+    from freehand import session
+    from freehand.runtime import claude, copilot
+    try:
+        models = claude.models()
+    except copilot.CopilotError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"Claude Code subscription verified ({len(models)} models). Sign out with `claude auth logout`.")
+    if default:
+        session.set_default_provider(providers.CLAUDE_AGENT)
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.service == providers.CLAUDE_AGENT:
+        if args.key_env:
+            print("Claude Agent uses `claude auth login`, not an API key.", file=sys.stderr)
+            return 2
+        return login_claude(args.default)
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
@@ -380,6 +400,15 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name == providers.CLAUDE_AGENT:
+        from freehand.runtime import claude, copilot
+        try:
+            for model in claude.models():
+                print(model)
+            return 0
+        except copilot.CopilotError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -504,7 +533,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
-            if prov_name == providers.COPILOT:
+            if prov_name == providers.CLAUDE_AGENT:
+                from freehand.runtime import claude
+                listed = [{"slug": name} for name in claude.models()]
+            elif prov_name == providers.COPILOT:
                 from freehand.runtime import copilot
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
@@ -1381,7 +1413,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", providers.CLAUDE_AGENT,
+                                                                     *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
                         "vertex and vertex-claude use the Google Cloud sign-in")
