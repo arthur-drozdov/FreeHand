@@ -93,14 +93,18 @@ def static_asset(url_path: str) -> tuple[bytes, str] | None:
     return data, kind
 
 
-def ui_stamp() -> dict[str, Any]:
+def ui_stamp(hub: Hub | None = None) -> dict[str, Any]:
     if not live_reload_enabled():
         return {"live_reload": False}
     css_h, app_h = hashlib.sha256(), hashlib.sha256()
     try:
         entries = sorted(WEB.iterdir(), key=lambda p: p.name)
     except OSError:
-        return {"live_reload": True, "css": "", "app": ""}
+        result: dict[str, Any] = {"live_reload": True, "css": "", "app": ""}
+        if hub is not None:
+            result["build"] = hub.build
+            result["backend_reload_pending"] = bool(hub.reload_pending)
+        return result
     for p in entries:
         if p.suffix not in TYPES:
             continue
@@ -110,7 +114,11 @@ def ui_stamp() -> dict[str, Any]:
             continue
         target = css_h if p.suffix == ".css" else app_h
         target.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
-    return {"live_reload": True, "css": css_h.hexdigest()[:16], "app": app_h.hexdigest()[:16]}
+    result = {"live_reload": True, "css": css_h.hexdigest()[:16], "app": app_h.hexdigest()[:16]}
+    if hub is not None:
+        result["build"] = hub.build
+        result["backend_reload_pending"] = bool(hub.reload_pending)
+    return result
 
 
 def themed(page: bytes) -> bytes:
@@ -375,9 +383,9 @@ def _interactive(s: dict[str, Any]) -> bool:
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, *, token: str | None = None) -> None:
         self.cwd = cwd.resolve()
-        self.token = secrets.token_urlsafe(24)
+        self.token = token or secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
         self.sidebar_index = session.SidebarIndex()
@@ -387,6 +395,7 @@ class Hub:
         self.signin: dict[str, Any] = {}  # latest sign-in shown in Settings
         self._chatgpt_signin: dict[str, Any] = {}
         self.build = ""                              # set by a background server (daemon.py), for its client
+        self.reload_pending = False                  # set by opt-in live backend reload while waiting for idle
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
@@ -1174,7 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ui-stamp"]:
-            self.json(ui_stamp())
+            self.json(ui_stamp(hub))
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
@@ -1639,11 +1648,16 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
-    hub = Hub(cwd)
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def make_server(cwd: Path, port: int = 0, *, token: str | None = None) -> tuple[ThreadingHTTPServer, Hub]:
+    hub = Hub(cwd, token=token)
     session.sync_catalog_later()
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server_cls = _ReuseThreadingHTTPServer if port else ThreadingHTTPServer
+    httpd = server_cls(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
     hub.search_index.warm()

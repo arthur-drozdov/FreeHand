@@ -8205,7 +8205,9 @@ function startLiveReload() {
       const cur = await res.json();
       if (!cur?.live_reload) return;
       if (!prev) { prev = cur; return; }
-      if (cur.app && prev.app && cur.app !== prev.app) {
+      const appChanged = Boolean(cur.app && prev.app && cur.app !== prev.app);
+      const buildChanged = Boolean(cur.build && prev.build && cur.build !== prev.build);
+      if (appChanged || buildChanged) {
         prev = cur;
         if (dialog?.open) {
           toast("Web UI updated", ["Reload", () => { keepDraft(); window.freehandStorage?.flush?.(); location.reload(); }]);
