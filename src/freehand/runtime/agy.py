@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import sys
 
 try:
@@ -11,9 +13,11 @@ try:
 except ImportError:
     import copilot
 
-INSTALL = "Install Google Antigravity CLI (`agy`) and sign in with `agy login`."
-CONFIG_ERROR = "Antigravity uses `agy login`, not an API key, gateway or request overrides."
+INSTALL = "Install Google Antigravity CLI (`agy`) 1.6.4 or newer and sign in with `agy login`."
+CONFIG_ERROR = "Antigravity uses `agy login`; custom endpoints, API keys, gateways, request_extra and max_output_tokens are not supported."
 API_BASE = "https://antigravity.google"
+MIN_VERSION = (1, 6, 4)
+_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 DEFAULT_MODELS = ["gemini-4-neon", "gemini-helium", "gemini-4-carbon", "gemini-4-hydrogen"]
 DEFAULT_EFFORTS: dict[str, list[str]] = {
     "gemini-4-neon": ["low", "medium", "high", "xhigh"],
@@ -23,6 +27,7 @@ DEFAULT_EFFORTS: dict[str, list[str]] = {
     "gemini-pro-orchestrator-neon": [],
     "gemini-pro-orchestrator": [],
 }
+_version_cache: dict[tuple[str, int, int], tuple[int, int, int] | None] = {}
 
 
 def find_cli() -> str | None:
@@ -42,14 +47,46 @@ def find_cli() -> str | None:
     return None
 
 
+def parse_version(text: str | None) -> tuple[int, int, int] | None:
+    if not text:
+        return None
+    m = _VERSION_RE.search(str(text))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def cli_version(cli: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(cli)
+        key = (cli, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if key in _version_cache:
+        return _version_cache[key]
+    try:
+        proc = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=5)
+        parsed = parse_version((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    except (OSError, subprocess.SubprocessError):
+        parsed = None
+    _version_cache[key] = parsed
+    return parsed
+
+
+def version_problem(cli: str) -> str | None:
+    ver = cli_version(cli)
+    if ver is not None and ver < MIN_VERSION:
+        found = ".".join(str(x) for x in ver)
+        need = ".".join(str(x) for x in MIN_VERSION)
+        return f"Google Antigravity CLI {need} or newer is required (found {found}). Update `agy` and try again."
+    return None
+
+
 def valid(cfg: dict) -> bool:
-    cap = cfg.get("max_output_tokens")
     return (
         cfg.get("auth") in (None, "auto")
         and not cfg.get("api_key_env")
         and not cfg.get("gateway")
         and not cfg.get("request_extra")
-        and (cap is None or (type(cap) is int and cap > 0))
+        and cfg.get("max_output_tokens") is None
         and (cfg.get("api_base") or API_BASE).rstrip("/") == API_BASE
     )
 
@@ -57,9 +94,10 @@ def valid(cfg: dict) -> bool:
 def problem(cfg: dict) -> str | None:
     if not valid(cfg):
         return CONFIG_ERROR
-    if not find_cli():
+    cli = find_cli()
+    if not cli:
         return INSTALL
-    return None
+    return version_problem(cli)
 
 
 class Bridge(copilot.Bridge):
@@ -67,8 +105,9 @@ class Bridge(copilot.Bridge):
     label = "Antigravity"
     install = INSTALL
     supports_interrupt = True
+    pause_idle_during_tool_calls = True
     default_error_status = 502
-    idle_seconds = 600  # Long shell commands can keep an MCP result pending between model requests.
+    idle_seconds = 600
 
     def account_identity(self) -> None:
         return None  # `agy` manages its own OAuth credential store.
@@ -77,6 +116,8 @@ class Bridge(copilot.Bridge):
         cli = find_cli()
         if not cli:
             raise copilot.CopilotError(INSTALL)
+        if err := version_problem(cli):
+            raise copilot.CopilotError(err)
         # Never allow ambient Gemini/Vertex API keys to override the `agy login` session.
         env = {k: v for k, v in os.environ.items()
                if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI")}

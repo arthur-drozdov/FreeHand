@@ -1889,6 +1889,15 @@ class Antigravity(Chat):
         if self.bridge is not None:
             self.bridge.close()
 
+    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+        kept, calls, text = super().digest(resp, keep_reasoning)
+        invalid = resp.get("_invalid_calls")
+        if isinstance(invalid, dict):
+            for call in calls:
+                if call.get("call_id") in invalid:
+                    call["invalid"] = invalid[call["call_id"]]
+        return kept, calls, text
+
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         try:
             from . import agy, copilot
@@ -1896,14 +1905,13 @@ class Antigravity(Chat):
             import agy
             import copilot
         cfg = agent.cfg
-        if not agy.valid(cfg):
+        check_cfg = {k: v for k, v in cfg.items() if k != "max_output_tokens"} if getattr(agent, "_compacting", False) else cfg
+        if not agy.valid(check_cfg):
             raise HTTPStatusError(400, agy.CONFIG_ERROR)
         if self.bridge is None:
             self.bridge = agy.Bridge()
         body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
-        if cfg.get("max_output_tokens"):
-            body["max_output_tokens"] = cfg["max_output_tokens"]
         agent.sending(body, "items")
         agent._last_transport = "antigravity-acp"
         # The bridge polls _check_cancel and can interrupt the ACP turn without closing its warm subprocess.

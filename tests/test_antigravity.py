@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -22,20 +24,49 @@ PNG_DATA_URL = "data:image/png;base64," + base64.b64encode(PNG_1X1).decode()
 
 def test_agy_config_validation_rejects_keys_gateways_and_overrides():
     assert agy.valid({})
-    assert agy.valid({"auth": "auto", "api_base": "https://antigravity.google", "max_output_tokens": 4096})
+    assert agy.valid({"auth": "auto", "api_base": "https://antigravity.google"})
     assert not agy.valid({"auth": "api_key"})
     assert not agy.valid({"api_key_env": "GEMINI_API_KEY"})
     assert not agy.valid({"gateway": {"api_base": "http://127.0.0.1:4000/v1"}})
     assert not agy.valid({"request_extra": {"temperature": 0.5}})
     assert not agy.valid({"api_base": "https://example.invalid/v1"})
+    assert not agy.valid({"max_output_tokens": 4096})
     assert not agy.valid({"max_output_tokens": 0})
     assert not agy.valid({"max_output_tokens": True})
 
 
+def test_agy_min_version_check(monkeypatch, tmp_path):
+    assert agy.parse_version("agy 1.6.4 (abc123)") == (1, 6, 4)
+    assert agy.parse_version("1.6.6") == (1, 6, 6)
+    assert agy.parse_version("unknown") is None
+
+    old_cli = tmp_path / "agy-old"
+    old_cli.write_text("#!/bin/sh\necho '1.6.3'\n", encoding="utf-8")
+    old_cli.chmod(0o755)
+    new_cli = tmp_path / "agy-new"
+    new_cli.write_text("#!/bin/sh\necho '1.6.4'\n", encoding="utf-8")
+    new_cli.chmod(0o755)
+
+    monkeypatch.setattr(agy, "_version_cache", {})
+    assert "1.6.4 or newer" in (agy.version_problem(str(old_cli)) or "")
+    assert agy.version_problem(str(new_cli)) is None
+
+    monkeypatch.setenv("FREEHAND_AGY_BIN", str(old_cli))
+    assert "1.6.4 or newer" in (agy.problem({}) or "")
+    with pytest.raises(copilot.CopilotError, match="1.6.4 or newer"):
+        agy.Bridge().launch()
+
+    with pytest.raises(agy_bridge.Problem, match="1.6.4 or newer"):
+        agy_bridge.check_min_version("1.6.3")
+    agy_bridge.check_min_version("1.6.4")
+    agy_bridge.check_min_version("1.6.6")
+
+
 def test_agy_bridge_launch_strips_ambient_google_api_keys(monkeypatch, tmp_path):
     fake_agy = tmp_path / "agy"
-    fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_agy.write_text("#!/bin/sh\necho '1.6.6'\n", encoding="utf-8")
     fake_agy.chmod(0o755)
+    monkeypatch.setattr(agy, "_version_cache", {})
     monkeypatch.setenv("FREEHAND_AGY_BIN", str(fake_agy))
     monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini")
     monkeypatch.setenv("GOOGLE_API_KEY", "secret-google")
@@ -49,6 +80,36 @@ def test_agy_bridge_launch_strips_ambient_google_api_keys(monkeypatch, tmp_path)
     assert "GEMINI_API_KEY" not in env
     assert "GOOGLE_API_KEY" not in env
     assert "GOOGLE_GENAI_USE_VERTEXAI" not in env
+
+
+def test_isolated_settings_agent_profile_and_auto_compact_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    agy_bridge.ensure_isolated_settings()
+    settings_path = tmp_path / ".gemini" / "antigravity-cli" / agy_bridge.CLI_DIR_NAME / "settings.json"
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert data["toolPermission"] == "strict"
+    assert data["allowNonWorkspaceAccess"] is False
+    assert "allow" not in data["permissions"]
+    assert "run_command(*)" in data["permissions"]["deny"]
+
+    profile_path = agy_bridge.write_agent_profile(tmp_path / "ws")
+    assert profile_path == tmp_path / "ws" / ".agents" / "agents" / "freehand" / "agent.md"
+    profile_text = profile_path.read_text(encoding="utf-8")
+    assert "excludeDefaultComponents: true" in profile_text
+    assert "tools: []" in profile_text
+    assert "inheritCustomizations: false" in profile_text
+    assert 'commandExecutionPolicy: "off"' in profile_text
+
+    loop = asyncio.new_event_loop()
+    try:
+        monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+        client = agy_bridge.ACPClient("/usr/bin/agy", str(tmp_path), {}, loop)
+        assert client.build_env()["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "99%"
+
+        monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "80%")
+        assert client.build_env()["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "80%"
+    finally:
+        loop.close()
 
 
 def test_agy_models_caches_efforts_and_deduplicates(monkeypatch):
@@ -104,7 +165,7 @@ def test_prompt_blocks_coalesces_text_and_validates_images():
         }])
 
 
-def test_suffix_and_interrupted_suffix_reuse_warm_session():
+def test_suffix_interrupted_suffix_and_continuation_parts():
     base_req = {
         "operation": "call",
         "model": "gemini-4-neon",
@@ -121,6 +182,30 @@ def test_suffix_and_interrupted_suffix_reuse_warm_session():
     after_int = {**base_req, "items": [base_req["items"][0], {"role": "assistant", "content": "partial"},
                                        {"role": "user", "content": "try again"}]}
     assert agy_bridge.interrupted_suffix(base_req, after_int) == [{"role": "user", "content": "try again"}]
+
+    tool_out = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}],
+    }
+    mid_follow = {
+        **base_req,
+        "items": [
+            base_req["items"][0],
+            tool_out,
+            {"role": "tool", "tool_call_id": "c1", "content": "file.py"},
+            {"role": "user", "content": "[harness] turn note"},
+            {"role": "user", "content": "actually inspect file.py"},
+        ],
+    }
+    parts = agy_bridge.continuation_parts(base_req, tool_out, mid_follow)
+    assert parts is not None
+    tool_blocks, user_msgs = parts
+    assert tool_blocks == [{"type": "text", "text": "file.py"}, {"type": "text", "text": "[harness] turn note"}]
+    assert user_msgs == [{"role": "user", "content": "actually inspect file.py"}]
+
+    edited_follow = {**mid_follow, "items": [{"role": "user", "content": "edited!"}, *mid_follow["items"][1:]]}
+    assert agy_bridge.continuation_parts(base_req, tool_out, edited_follow) is None
 
 
 def test_error_status_maps_auth_quota_overload_and_invalid_model():
@@ -151,7 +236,103 @@ def test_extract_models_groups_effort_variants_and_excludes_claude():
     assert by_slug["gemini-pro-orchestrator"]["efforts"] == []
 
 
-def test_mcp_bridge_auth_validation_and_tool_handoff():
+def test_permission_decisions_fail_closed_and_bind_single_use_grants(tmp_path):
+    loop = asyncio.new_event_loop()
+    specs = [
+        {
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+        {
+            "name": "summarize",
+            "description": "Tool that declares toolSummary in its own schema",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}, "toolSummary": {"type": "string"}},
+                "required": ["text", "toolSummary"],
+            },
+        },
+    ]
+    mcp = agy_bridge.FreehandMCPServer(loop, specs, require_grants=True)
+    acp = agy_bridge.ACPClient("/usr/bin/agy", str(tmp_path), mcp.tool_specs, loop, mcp=mcp)
+    opts = [
+        {"optionId": "allow_always_id", "kind": "allow_always"},
+        {"optionId": "allow_once_id", "kind": "allow_once"},
+        {"optionId": "reject_id", "kind": "reject_once"},
+    ]
+    allow_only_opts = [{"optionId": "allow_once_id", "kind": "allow_once"}]
+
+    try:
+        # Built-in tools reject when a reject option exists, and cancel (never allow!) when no reject option exists.
+        acp.active_turn_id = 1
+        mcp.set_active_turn(1)
+        assert acp.decide_permission({
+            "toolCall": {"name": "run_command", "args": {"command": "id"}},
+            "options": opts,
+        }) == {"outcome": {"outcome": "selected", "optionId": "reject_id"}}
+        assert acp.decide_permission({
+            "toolCall": {"name": "run_command", "args": {"command": "id"}},
+            "options": allow_only_opts,
+        }) == {"outcome": {"outcome": "cancelled"}}
+
+        # Non-freehand MCP server fails closed.
+        assert acp.decide_permission({
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "other", "ToolName": "bash", "Arguments": {}}},
+            "options": allow_only_opts,
+        }) == {"outcome": {"outcome": "cancelled"}}
+
+        # Direct Freehand tool fails closed when no turn is active.
+        acp.active_turn_id = None
+        mcp.set_active_turn(None)
+        assert acp.decide_permission({
+            "toolCall": {"name": "mcp_freehand_bash", "args": {"command": "pwd"}},
+            "options": allow_only_opts,
+        }) == {"outcome": {"outcome": "cancelled"}}
+
+        # Direct Freehand tool prefers allow_once and strips synthetic undeclared toolSummary from grant binding.
+        acp.active_turn_id = 7
+        mcp.set_active_turn(7)
+        assert acp.decide_permission({
+            "toolCall": {"name": "mcp_freehand_bash", "args": {"command": "pwd", "toolSummary": "Check cwd"}},
+            "options": opts,
+        }) == {"outcome": {"outcome": "selected", "optionId": "allow_once_id"}}
+        assert not mcp.consume_grant("bash", {"command": "whoami"})  # changed args rejected
+        assert mcp.consume_grant("bash", {"command": "pwd"}) is True  # MCP delivery without toolSummary matches
+        assert mcp.consume_grant("bash", {"command": "pwd"}) is False  # single-use replay rejected
+
+        # Direct tool whose schema DOES declare toolSummary preserves it in the grant binding.
+        assert acp.decide_permission({
+            "toolCall": {"name": "mcp_freehand_summarize", "args": {"text": "hi", "toolSummary": "keep-me"}},
+            "options": opts,
+        }) == {"outcome": {"outcome": "selected", "optionId": "allow_once_id"}}
+        assert mcp.consume_grant("summarize", {"text": "hi"}) is False
+        assert mcp.consume_grant("summarize", {"text": "hi", "toolSummary": "keep-me"}) is True
+
+        # Lazy call_mcp_tool shape (both dict and JSON-string Arguments) also binds single-use grants.
+        assert acp.decide_permission({
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "freehand", "ToolName": "bash", "Arguments": '{"command": "date"}'},
+            },
+            "options": opts,
+        }) == {"outcome": {"outcome": "selected", "optionId": "allow_once_id"}}
+        assert mcp.consume_grant("bash", {"command": "date"}) is True
+        assert mcp.consume_grant("bash", {"command": "date"}) is False
+
+        # Clearing turn grants revokes unused permissions.
+        assert acp.decide_permission({
+            "toolCall": {"name": "mcp_freehand_bash", "args": {"command": "ls"}},
+            "options": opts,
+        }) == {"outcome": {"outcome": "selected", "optionId": "allow_once_id"}}
+        mcp.clear_turn_grants(7)
+        assert mcp.consume_grant("bash", {"command": "ls"}) is False
+    finally:
+        mcp.close()
+        loop.close()
+
+
+def test_mcp_bridge_auth_always_load_grants_and_invalid_arg_handoff():
     loop = asyncio.new_event_loop()
     specs = [{
         "name": "bash",
@@ -162,8 +343,9 @@ def test_mcp_bridge_auth_validation_and_tool_handoff():
             "required": ["command"],
         },
     }]
-    mcp = agy_bridge.FreehandMCPServer(loop, specs)
+    mcp = agy_bridge.FreehandMCPServer(loop, specs, require_grants=True)
     mcp.start()
+    mcp.set_active_turn(1)
 
     def post(payload, token=mcp.token):
         headers = {"Content-Type": "application/json"}
@@ -181,33 +363,59 @@ def test_mcp_bridge_auth_validation_and_tool_handoff():
         assert post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=None)[0] == 401
         assert post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token="wrong")[0] == 401
 
-        # List tools with valid token.
+        # tools/list advertises antigravity/alwaysLoad so tools are direct rather than deferred.
         code, listed = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         assert code == 200
-        assert [t["name"] for t in listed["result"]["tools"]] == ["bash"]
+        tools = listed["result"]["tools"]
+        assert [t["name"] for t in tools] == ["bash"]
+        assert tools[0]["_meta"] == {"antigravity/alwaysLoad": True}
 
-        # Unknown tool and invalid args return MCP tool errors without entering the handoff queue.
+        # Unknown tool or unpermitted call returns MCP error without entering the handoff queue.
         code, unknown = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                               "params": {"name": "run_command", "arguments": {}}})
         assert code == 200 and unknown["result"]["isError"] is True
 
-        code, bad_args = post({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                               "params": {"name": "bash", "arguments": {}}})
-        assert code == 200 and bad_args["result"]["isError"] is True
+        code, denied = post({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                             "params": {"name": "bash", "arguments": {"command": "echo nope"}}})
+        assert code == 200 and denied["result"]["isError"] is True
+        assert mcp.pending.empty()
 
-        # Valid tool call hands off through pending queue and returns Freehand's supplied result.
+        # Granted call with schema-invalid args IS handed off to Freehand with invalid_err (not swallowed).
+        mcp.grant_once(1, "bash", {})
+        bad_holder = {}
+
+        def invoke_bad():
+            bad_holder["resp"] = post({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                       "params": {"name": "bash", "arguments": {}}})
+
+        t_bad = threading.Thread(target=invoke_bad, daemon=True)
+        t_bad.start()
+
+        async def resolve_bad():
+            name, args, cfut, invalid_err = await asyncio.wait_for(mcp.pending.get(), timeout=5)
+            assert name == "bash" and args == {}
+            assert invalid_err and "command" in invalid_err
+            cfut.set_result("bash: invalid arguments; nothing was run")
+
+        loop.run_until_complete(resolve_bad())
+        t_bad.join(timeout=5)
+        code, bad_resp = bad_holder["resp"]
+        assert code == 200 and bad_resp["result"]["isError"] is True
+
+        # Granted valid tool call hands off cleanly and cannot be replayed without a new grant.
+        mcp.grant_once(1, "bash", {"command": "echo hi"})
         holder = {}
 
         def invoke_tool():
-            holder["resp"] = post({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            holder["resp"] = post({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
                                    "params": {"name": "bash", "arguments": {"command": "echo hi"}}})
 
         worker = threading.Thread(target=invoke_tool, daemon=True)
         worker.start()
 
         async def resolve_one():
-            name, args, cfut = await asyncio.wait_for(mcp.pending.get(), timeout=5)
-            assert name == "bash" and args == {"command": "echo hi"}
+            name, args, cfut, invalid_err = await asyncio.wait_for(mcp.pending.get(), timeout=5)
+            assert name == "bash" and args == {"command": "echo hi"} and invalid_err is None
             cfut.set_result("hi\n")
 
         loop.run_until_complete(resolve_one())
@@ -215,12 +423,82 @@ def test_mcp_bridge_auth_validation_and_tool_handoff():
         code, ok = holder["resp"]
         assert code == 200 and ok["result"]["isError"] is False
         assert ok["result"]["content"] == [{"type": "text", "text": "hi\n"}]
+
+        # Replaying the exact same call without a new grant is denied.
+        code, replay = post({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                             "params": {"name": "bash", "arguments": {"command": "echo hi"}}})
+        assert code == 200 and replay["result"]["isError"] is True
     finally:
         mcp.close()
         loop.close()
 
 
-def test_provider_convert_usage_and_error_handling(monkeypatch):
+def test_query_handles_truncation_refusal_and_cancellation_stop_reasons(monkeypatch):
+    class StubACP:
+        def __init__(self, loop, stop_reason: str, chunk: str = ""):
+            self.loop = loop
+            self.session_id = "sess-1"
+            self.active_turn_id = None
+            self.proc = None
+            self.updates = asyncio.Queue()
+            self.stop_reason = stop_reason
+            self.chunk = chunk
+            self.cancelled = False
+
+        def start_request(self, method, params):
+            fut = self.loop.create_future()
+            if self.chunk:
+                self.updates.put_nowait({"sessionUpdate": "agent_message_chunk", "content": {"text": self.chunk}})
+            fut.set_result({"result": {"stopReason": self.stop_reason}})
+            return 1, fut
+
+        def cancel(self):
+            self.cancelled = True
+
+    def run_case(stop_reason: str, chunk: str = ""):
+        emitted = []
+        monkeypatch.setattr(agy_bridge, "emit", lambda **msg: emitted.append(msg))
+        loop = asyncio.new_event_loop()
+        mcp = agy_bridge.FreehandMCPServer(loop, [])
+        acp = StubACP(loop, stop_reason, chunk=chunk)
+        req = {"operation": "call", "model": "gemini-4-neon", "items": [{"role": "user", "content": "hi"}]}
+        try:
+            prev, out = loop.run_until_complete(agy_bridge.query(acp, req, mcp, "gemini-4-neon"))
+            return prev, out, emitted
+        finally:
+            mcp.close()
+            loop.close()
+
+    # max_tokens -> incomplete with reason
+    _, out, emitted = run_case("max_tokens", chunk="partial answer")
+    assert out == {"role": "assistant", "content": "partial answer"}
+    res = next(m["result"] for m in emitted if "result" in m)
+    assert res["status"] == "incomplete"
+    assert res["incomplete_details"] == {"reason": "max_tokens"}
+    assert res["stop_reason"] == "max_tokens"
+
+    # max_turn_requests -> incomplete even if no text was emitted
+    _, out, emitted = run_case("max_turn_requests", chunk="")
+    assert out == {"role": "assistant", "content": ""}
+    res = next(m["result"] for m in emitted if "result" in m)
+    assert res["status"] == "incomplete"
+    assert res["incomplete_details"] == {"reason": "max_turn_requests"}
+
+    # refusal -> refusal metadata with empty output, returns (None, None) to drop refused session cleanly
+    prev, out, emitted = run_case("refusal", chunk="should be discarded")
+    assert prev is None and out is None
+    res = next(m["result"] for m in emitted if "result" in m)
+    assert res["output"] == {}
+    assert res["refusal"] == {"type": "refusal"}
+    assert res["stop_reason"] == "refusal"
+
+    # cancelled -> interrupted=True, distinct from refusal and truncation
+    _, out, emitted = run_case("cancelled", chunk="cut off")
+    assert out is agy_bridge.INTERRUPTED
+    assert any(m.get("interrupted") is True for m in emitted)
+
+
+def test_provider_convert_digest_usage_compaction_and_error_handling(monkeypatch):
     items = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "ok", "tool_calls": [
@@ -232,6 +510,20 @@ def test_provider_convert_usage_and_error_handling(monkeypatch):
         converted = providers.convert(items, providers.ANTIGRAVITY, target)
         assert converted is not None
         assert providers.convert(converted, target, providers.ANTIGRAVITY) == items
+
+    # Antigravity.digest attaches bridge-reported invalid-argument errors onto tool calls.
+    prov = providers.Antigravity()
+    kept, calls, text = prov.digest({
+        "output": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        "_invalid_calls": {"c1": "bash: Missing required parameter(s): command; nothing was run"},
+    })
+    assert len(kept) == 1 and text == ""
+    assert calls[0]["call_id"] == "c1"
+    assert calls[0]["invalid"] == "bash: Missing required parameter(s): command; nothing was run"
 
     events = []
 
@@ -260,6 +552,7 @@ def test_provider_convert_usage_and_error_handling(monkeypatch):
         tools = []
         _response_started = False
         _last_transport = None
+        _compacting = False
 
         def sending(self, body, key):
             pass
@@ -270,7 +563,6 @@ def test_provider_convert_usage_and_error_handling(monkeypatch):
         def _check_cancel(self):
             pass
 
-    prov = providers.Antigravity()
     prov.bridge = FakeBridge()
     res = prov.send(FakeAgent(), None, "antigravity")
     assert res["usage"] == {
@@ -280,6 +572,15 @@ def test_provider_convert_usage_and_error_handling(monkeypatch):
         "output_tokens_details": {"reasoning_tokens": 7},
     }
     assert any(ev == "response.output_text.delta" for ev, _ in events)
+
+    # User-configured max_output_tokens is rejected, while internal compaction summaries remain allowed.
+    bad_agent = FakeAgent()
+    bad_agent.cfg = {**FakeAgent.cfg, "max_output_tokens": 4096}
+    with pytest.raises(providers.HTTPStatusError) as bad_exc:
+        prov.send(bad_agent, None, "antigravity")
+    assert bad_exc.value.status == 400
+    bad_agent._compacting = True
+    assert prov.send(bad_agent, None, "antigravity")["content"] == "Hi"
 
     class FailingBridge:
         def request(self, *a, **kw):
@@ -298,6 +599,7 @@ def test_provider_convert_usage_and_error_handling(monkeypatch):
 def test_connections_ui_and_cli_integration(monkeypatch, tmp_path):
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(agy, "find_cli", lambda: "/usr/local/bin/agy")
+    monkeypatch.setattr(agy, "version_problem", lambda cli_path: None)
 
     assert session.DEFAULT_MODELS[providers.ANTIGRAVITY] == "gemini-4-neon"
     assert session.credentials_problem({"provider": providers.ANTIGRAVITY}) is None
@@ -322,8 +624,10 @@ def test_connections_ui_and_cli_integration(monkeypatch, tmp_path):
     assert session.load_settings()["provider"] == providers.ANTIGRAVITY
 
 
-def test_bridge_warm_interrupt_preserves_subprocess(tmp_path):
-    # A tiny fake bridge process that handles a call, waits for interrupt, acknowledges it, and stays alive.
+def test_bridge_warm_interrupt_and_idle_timer_pause_during_tool_calls(tmp_path):
+    assert copilot.Bridge.pause_idle_during_tool_calls is False
+    assert agy.Bridge.pause_idle_during_tool_calls is True
+
     script = tmp_path / "fake_bridge.py"
     script.write_text(
         "import json, sys\n"
@@ -331,7 +635,13 @@ def test_bridge_warm_interrupt_preserves_subprocess(tmp_path):
         "    msg = json.loads(line)\n"
         "    op = msg.get('operation')\n"
         "    if op == 'call':\n"
-        "        print(json.dumps({'event': 'tick'}), flush=True)\n"
+        "        mode = msg.get('mode', 'tick')\n"
+        "        if mode == 'tick':\n"
+        "            print(json.dumps({'event': 'tick'}), flush=True)\n"
+        "        elif mode == 'tool':\n"
+        "            print(json.dumps({'result': {'output': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1'}]}}}), flush=True)\n"
+        "        else:\n"
+        "            print(json.dumps({'result': {'output': {'role': 'assistant', 'content': 'done'}}}), flush=True)\n"
         "    elif op == 'interrupt':\n"
         "        print(json.dumps({'interrupted': True}), flush=True)\n"
         "    elif op == 'ping':\n"
@@ -343,19 +653,20 @@ def test_bridge_warm_interrupt_preserves_subprocess(tmp_path):
         module = "fake_bridge"
         label = "FakeWarm"
         supports_interrupt = True
-        idle_seconds = 60
+        pause_idle_during_tool_calls = True
+        idle_seconds = 0.25
 
         def account_identity(self):
             return None
 
         def launch(self):
-            import os
             env = dict(os.environ)
             env["PYTHONPATH"] = str(tmp_path) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
             return sys.executable, env
 
     bridge = WarmBridge()
     try:
+        # 1. Warm interrupt keeps subprocess alive.
         cancel = False
 
         def on_notify(msg):
@@ -368,10 +679,25 @@ def test_bridge_warm_interrupt_preserves_subprocess(tmp_path):
                 raise RuntimeError("cancelled")
 
         with pytest.raises(RuntimeError, match="cancelled"):
-            bridge.request("call", {"items": []}, timeout=5, notify=on_notify, check=check)
+            bridge.request("call", {"items": [], "mode": "tick"}, timeout=5, notify=on_notify, check=check)
         pid_after_interrupt = bridge.process.pid
         assert bridge.process.poll() is None
         assert bridge.request("ping", timeout=5) == "pong"
         assert bridge.process.pid == pid_after_interrupt
+
+        # 2. Returning tool_calls pauses idle shutdown while Freehand executes the tool.
+        res_tool = bridge.request("call", {"items": [], "mode": "tool"}, timeout=5)
+        assert res_tool["output"]["tool_calls"]
+        time.sleep(0.45)
+        assert bridge.process is not None and bridge.process.poll() is None
+        assert bridge.process.pid == pid_after_interrupt
+
+        # 3. Returning a final text response (no tool_calls) re-arms idle shutdown cleanly.
+        res_final = bridge.request("call", {"items": [], "mode": "final"}, timeout=5)
+        assert res_final["output"]["content"] == "done"
+        deadline = time.monotonic() + 1.5
+        while bridge.process is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert bridge.process is None
     finally:
         bridge.close()

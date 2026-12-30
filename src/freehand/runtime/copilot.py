@@ -187,6 +187,7 @@ class Bridge:
     label = "Copilot"
     install = INSTALL
     supports_interrupt = False
+    pause_idle_during_tool_calls = False
     default_error_status = 400
     idle_seconds: float | None = None
 
@@ -300,10 +301,14 @@ class Bridge:
                         status = int(message.get("status") or self.default_error_status)
                         raise CopilotError(str(message["error"]), status)
                     if "result" in message:
-                        self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
-                        self.idle.daemon = True
-                        self.idle.start()
-                        return message["result"]
+                        result = message["result"]
+                        out = result.get("output") if isinstance(result, dict) else None
+                        pending_tools = isinstance(out, dict) and bool(out.get("tool_calls"))
+                        if not (self.pause_idle_during_tool_calls and pending_tools):
+                            self.idle = threading.Timer(self.idle_seconds or IDLE_SECONDS, self._idle_close)
+                            self.idle.daemon = True
+                            self.idle.start()
+                        return result
                     if operation == "call":
                         deadline = time.monotonic() + timeout
                     if notify:

@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sys
@@ -22,6 +23,10 @@ import uuid
 
 INTERRUPTED = object()
 CLI_DIR_NAME = "freehand-acp"
+AGENT_NAME = "freehand"
+MIN_VERSION = (1, 6, 4)
+_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+DEFAULT_AUTO_COMPACT_OVERRIDE = "99%"
 EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 PREFERRED_MODELS = ("gemini-4-neon", "gemini-helium", "gemini-4-carbon", "gemini-4-hydrogen")
 BUILTIN_DENY = [
@@ -31,22 +36,45 @@ BUILTIN_DENY = [
     "schedule(*)", "manage_task(*)", "ask_question(*)", "update_steps(*)", "run_workflow(*)",
     "swarm(*)", "send_message(*)", "view_file(*)", "create_file(*)",
 ]
-FREEHAND_ROUTING_HEADER = (
-    "You are running inside Freehand. Freehand owns the real workspace and executes all tools.\n"
-    "CRITICAL RULES:\n"
-    "- Never call Antigravity built-in tools (run_command, read_file, write_file, edit_file, "
-    "search_web, browser, invoke_subagent, etc.) — they are disabled and will be denied.\n"
-    "- Use ONLY the MCP tools exposed by the `freehand` MCP server (such as `bash`, "
-    "`request_user_input`, or any other declared Freehand tool) for every action.\n"
-    "- Your own working directory is an empty sandbox; all user files live in the workspace "
-    "accessed through Freehand's tools."
+FREEHAND_AGENT_PROFILE = (
+    "---\n"
+    f"name: {AGENT_NAME}\n"
+    'description: "Freehand host-owned tool bridge"\n'
+    "mainAgent: true\n"
+    "subagent: false\n"
+    "tools: []\n"
+    "inheritCustomizations: false\n"
+    "excludeDefaultComponents: true\n"
+    'commandExecutionPolicy: "off"\n'
+    "---\n"
 )
+FREEHAND_ROUTING_HEADER = (
+    "Freehand manages the workspace and executes tools via the `freehand` MCP server. "
+    "Use only the declared `freehand` MCP tools for workspace actions."
+)
+DIRECT_TOOL_PREFIX = "mcp_freehand_"
+TRUNCATION_REASONS = frozenset({"max_tokens", "max_turn_requests"})
 
 
 class Problem(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
         self.status = status
+
+
+def parse_version(text: str | None) -> tuple[int, int, int] | None:
+    if not text:
+        return None
+    m = _VERSION_RE.search(str(text))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def check_min_version(version_text: str | None) -> None:
+    parsed = parse_version(version_text)
+    if parsed is not None and parsed < MIN_VERSION:
+        found = ".".join(str(x) for x in parsed)
+        need = ".".join(str(x) for x in MIN_VERSION)
+        raise Problem(f"Google Antigravity CLI {need} or newer is required (found {found}). Update `agy` and try again.")
 
 
 def find_cli() -> str | None:
@@ -84,7 +112,8 @@ def log_exception(exc: BaseException) -> None:
 
 def ensure_isolated_settings() -> None:
     """Write a strict per-client settings.json under ~/.gemini/antigravity-cli/freehand-acp/
-    so built-in AGY tools are hard-denied while reusing the user's `agy login` credentials."""
+    with built-in AGY tools hard-denied and no blanket MCP allow rule so each Freehand tool
+    call goes through explicit per-call `allow_once` authorization."""
     settings_dir = Path.home() / ".gemini" / "antigravity-cli" / CLI_DIR_NAME
     settings_dir.mkdir(parents=True, exist_ok=True)
     path = settings_dir / "settings.json"
@@ -93,7 +122,6 @@ def ensure_isolated_settings() -> None:
         "allowNonWorkspaceAccess": False,
         "permissions": {
             "deny": BUILTIN_DENY,
-            "allow": ["mcp(freehand)"],
         },
     }
     encoded = json.dumps(desired, indent=2) + "\n"
@@ -110,6 +138,73 @@ def ensure_isolated_settings() -> None:
         os.close(fd)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+def write_agent_profile(cwd: str | Path) -> Path:
+    """Install the minimal custom agent profile into the ephemeral ACP workspace."""
+    folder = Path(cwd) / ".agents" / "agents" / AGENT_NAME
+    folder.mkdir(parents=True, exist_ok=True)
+    profile_path = folder / "agent.md"
+    profile_path.write_text(FREEHAND_AGENT_PROFILE, encoding="utf-8")
+    return profile_path
+
+
+def _canonical_args(args: dict) -> str:
+    return json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _schema_declares_field(spec: dict | None, field: str) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    params = spec.get("parameters")
+    props = params.get("properties") if isinstance(params, dict) else None
+    return isinstance(props, dict) and field in props
+
+
+def parse_freehand_tool_call(tc: dict, tool_specs: dict[str, dict]) -> tuple[str, dict, bool] | None:
+    """Parse an ACP toolCall payload for either direct (`mcp_freehand_<tool>`) or lazy (`call_mcp_tool`)
+    Freehand MCP invocations. Returns `(tool_name, bind_args, is_direct)` or `None` when unrecognized."""
+    if not isinstance(tc, dict):
+        return None
+    name = str(tc.get("name") or "")
+    raw_args = tc.get("args") if isinstance(tc.get("args"), dict) else (
+        tc.get("rawInput") if isinstance(tc.get("rawInput"), dict) else None
+    )
+    if name == "call_mcp_tool":
+        if not isinstance(raw_args, dict) or raw_args.get("ServerName") != "freehand":
+            return None
+        tname = str(raw_args.get("ToolName") or "")
+        if tname not in tool_specs:
+            return None
+        inner = raw_args.get("Arguments")
+        if inner is None:
+            bind_args: dict = {}
+        elif isinstance(inner, dict):
+            bind_args = dict(inner)
+        elif isinstance(inner, str):
+            try:
+                parsed = json.loads(inner)
+            except ValueError:
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            bind_args = parsed
+        else:
+            return None
+        return tname, bind_args, False
+
+    if name.startswith(DIRECT_TOOL_PREFIX):
+        tname = name[len(DIRECT_TOOL_PREFIX):]
+        if tname not in tool_specs or not isinstance(raw_args, dict):
+            return None
+        bind_args = dict(raw_args)
+        # Direct `agy` permission payloads include a synthetic `toolSummary` field that MCP strips
+        # before delivery unless the tool schema declares it. Strip it only from the binding copy.
+        if "toolSummary" in bind_args and not _schema_declares_field(tool_specs.get(tname), "toolSummary"):
+            bind_args.pop("toolSummary", None)
+        return tname, bind_args, True
+
+    return None
 
 
 class _Control:
@@ -217,7 +312,7 @@ def prompt_blocks(items: list[dict]) -> list[dict]:
 
 
 def suffix(request: dict, output: dict, following: dict | None) -> list[dict]:
-    keys = ("operation", "model", "tools", "prompt", "effort", "max_output_tokens")
+    keys = ("operation", "model", "tools", "prompt", "effort")
     if not following or any(request.get(k) != following.get(k) for k in keys):
         return []
     history = request["items"] + [output]
@@ -226,7 +321,7 @@ def suffix(request: dict, output: dict, following: dict | None) -> list[dict]:
 
 def interrupted_suffix(previous: dict, following: dict | None) -> list[dict]:
     """Items to send on the same live ACP session after an interrupted model call."""
-    keys = ("operation", "model", "tools", "prompt", "effort", "max_output_tokens")
+    keys = ("operation", "model", "tools", "prompt", "effort")
     if not following or any(previous.get(k) != following.get(k) for k in keys):
         return []
     base = previous["items"]
@@ -266,7 +361,7 @@ def _tool_blocks(rows: list[dict]) -> list[dict] | None:
 
 def continuation_parts(request: dict, output: dict, following: dict | None):
     """Split a matching mid-turn follow-up into (mcp_content_blocks, human_user_messages)."""
-    keys = ("operation", "model", "tools", "prompt", "effort", "max_output_tokens")
+    keys = ("operation", "model", "tools", "prompt", "effort")
     if not following or any(request.get(k) != following.get(k) for k in keys):
         return None
     base = request["items"]
@@ -349,7 +444,9 @@ class Usage:
             self.previous = {}
         self.latest = {k: max(v, self.previous.get(k, 0)) for k, v in counts.items()}
 
-    def response(self, output: dict, model: str) -> dict:
+    def response(self, output: dict, model: str, *, status: str = "completed",
+                 incomplete_details: dict | None = None, refusal: dict | None = None,
+                 stop_reason: str | None = None, invalid_calls: dict[str, str] | None = None) -> dict:
         delta = {k: max(0, self.latest.get(k, 0) - self.previous.get(k, 0))
                  for k in ("input_tokens", "cache_read_input_tokens",
                            "cache_creation_input_tokens", "output_tokens", "reasoning_tokens")}
@@ -357,28 +454,71 @@ class Usage:
         context = self.context_used or (
             delta["input_tokens"] + delta["cache_read_input_tokens"] + delta["cache_creation_input_tokens"]
         )
-        return {
+        res = {
             "output": output,
             "usage": delta,
             "model": model,
-            "status": "completed",
+            "status": status,
             "_provider_context_tokens": context,
         }
+        if incomplete_details is not None:
+            res["incomplete_details"] = incomplete_details
+        if refusal is not None:
+            res["refusal"] = refusal
+        if stop_reason is not None:
+            res["stop_reason"] = stop_reason
+        if invalid_calls:
+            res["_invalid_calls"] = invalid_calls
+        return res
 
 
 class FreehandMCPServer:
     """Loopback-only Streamable HTTP MCP server bridging `agy acp` tool calls to Freehand."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, tool_specs: list[dict], control: _Control | None = None):
+    def __init__(self, loop: asyncio.AbstractEventLoop, tool_specs: list[dict],
+                 control: _Control | None = None, *, require_grants: bool = True):
         self.loop = loop
         self.tool_specs = {spec["name"]: spec for spec in tool_specs}
         self.control = control
+        self.require_grants = require_grants
         self.token = secrets.token_hex(24)
         self.pending: asyncio.Queue = asyncio.Queue()
         self._active_futures: set[concurrent.futures.Future] = set()
+        self._grants: list[tuple[int, str, str]] = []
+        self._active_turn_id: int | None = None
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self.url = ""
+
+    def set_active_turn(self, turn_id: int | None) -> None:
+        with self._lock:
+            self._active_turn_id = turn_id
+            if turn_id is None:
+                self._grants.clear()
+
+    def clear_turn_grants(self, turn_id: int) -> None:
+        with self._lock:
+            self._grants = [g for g in self._grants if g[0] != turn_id]
+
+    def grant_once(self, turn_id: int, name: str, args: dict) -> None:
+        with self._lock:
+            self._grants.append((turn_id, name, _canonical_args(args)))
+
+    def consume_grant(self, name: str, args: dict) -> bool:
+        if not self.require_grants:
+            return True
+        if not isinstance(args, dict):
+            return False
+        key = _canonical_args(args)
+        with self._lock:
+            turn_id = self._active_turn_id
+            if turn_id is None:
+                return False
+            for idx, (gid, gname, gkey) in enumerate(self._grants):
+                if gid == turn_id and gname == name and gkey == key:
+                    del self._grants[idx]
+                    return True
+            return False
 
     def start(self) -> None:
         parent = self
@@ -436,6 +576,7 @@ class FreehandMCPServer:
                             "name": spec["name"],
                             "description": spec.get("description") or "",
                             "inputSchema": spec.get("parameters") or {"type": "object", "properties": {}},
+                            "_meta": {"antigravity/alwaysLoad": True},
                         }
                         for spec in parent.tool_specs.values()
                     ]
@@ -457,13 +598,12 @@ class FreehandMCPServer:
                             },
                         })
                         return
-                    err = _validate_tool_args(spec, args)
-                    if err:
+                    if not parent.consume_grant(name, args):
                         self._send(200, {
                             "jsonrpc": "2.0",
                             "id": mid,
                             "result": {
-                                "content": [{"type": "text", "text": f"Invalid arguments for {name}: {err}"}],
+                                "content": [{"type": "text", "text": f"Tool call denied: missing or already-consumed one-time permission grant for {name}."}],
                                 "isError": True,
                             },
                         })
@@ -478,17 +618,20 @@ class FreehandMCPServer:
                             },
                         })
                         return
+                    # Forward schema-invalid calls to Freehand with the validation error so they are recorded in
+                    # transcript.json and counted against the turn without executing the tool.
+                    invalid_err = _validate_tool_args(spec, args)
                     cfut: concurrent.futures.Future = concurrent.futures.Future()
                     with parent._lock:
                         parent._active_futures.add(cfut)
-                    parent.loop.call_soon_threadsafe(parent.pending.put_nowait, (name, args, cfut))
+                    parent.loop.call_soon_threadsafe(parent.pending.put_nowait, (name, args, cfut, invalid_err))
                     try:
                         value = cfut.result()
                         blocks = value if isinstance(value, list) else [{"type": "text", "text": str(value)}]
                         self._send(200, {
                             "jsonrpc": "2.0",
                             "id": mid,
-                            "result": {"content": blocks, "isError": False},
+                            "result": {"content": blocks, "isError": bool(invalid_err)},
                         })
                     except Exception:
                         self._send(200, {
@@ -526,9 +669,12 @@ class FreehandMCPServer:
         threading.Thread(target=srv.serve_forever, name="freehand-agy-mcp", daemon=True).start()
 
     def abort(self) -> None:
+        with self._lock:
+            self._grants.clear()
+            self._active_turn_id = None
         while not self.pending.empty():
             try:
-                _, _, cfut = self.pending.get_nowait()
+                _, _, cfut, _ = self.pending.get_nowait()
                 if not cfut.done():
                     cfut.set_result("[interrupted by the user]")
             except asyncio.QueueEmpty:
@@ -606,25 +752,34 @@ def _extract_models(session_result: dict) -> list[dict]:
 class ACPClient:
     """Async JSON-RPC 2.0 client over stdio to `agy acp`."""
 
-    def __init__(self, cli: str, cwd: str, allowed_tools: set[str], loop: asyncio.AbstractEventLoop):
+    def __init__(self, cli: str, cwd: str, tool_specs: dict[str, dict], loop: asyncio.AbstractEventLoop,
+                 mcp: FreehandMCPServer | None = None):
         self.cli = cli
         self.cwd = cwd
-        self.allowed_tools = allowed_tools
+        self.tool_specs = tool_specs
         self.loop = loop
+        self.mcp = mcp
         self.proc: asyncio.subprocess.Process | None = None
         self._next_id = 1
         self._waiters: dict[int, asyncio.Future] = {}
         self.updates: asyncio.Queue = asyncio.Queue()
         self._reader_task: asyncio.Task | None = None
         self.session_id: str | None = None
+        self.active_turn_id: int | None = None
         self._closed = False
+
+    def build_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", DEFAULT_AUTO_COMPACT_OVERRIDE)
+        return env
 
     async def start(self) -> None:
         ensure_isolated_settings()
-        env = dict(os.environ)
+        write_agent_profile(self.cwd)
+        env = self.build_env()
         self.proc = await asyncio.create_subprocess_exec(
             self.cli, "acp", "--disable-telemetry", "--include-default-customizations=false",
-            "--cli_dir_name", CLI_DIR_NAME,
+            "--cli_dir_name", CLI_DIR_NAME, "--agent", AGENT_NAME,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -678,23 +833,33 @@ class ACPClient:
             self._write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session_id}})
             self.loop.create_task(self._drain())
 
+    def decide_permission(self, params: dict) -> dict:
+        """Fail-closed ACP permission decision with single-use `allow_once` grants bound to the active turn."""
+        opts = params.get("options") or []
+        tc = params.get("toolCall") or {}
+        allow = (
+            next((o["optionId"] for o in opts if o.get("kind") == "allow_once"), None)
+            or next((o["optionId"] for o in opts if o.get("kind") == "allow_always"), None)
+        )
+        reject = next((o["optionId"] for o in opts if o.get("kind") in ("reject_once", "reject_always")), None)
+
+        parsed = parse_freehand_tool_call(tc, self.tool_specs)
+        if parsed is not None and self.active_turn_id is not None and allow is not None:
+            tname, bind_args, _ = parsed
+            if self.mcp is not None:
+                self.mcp.grant_once(self.active_turn_id, tname, bind_args)
+            return {"outcome": {"outcome": "selected", "optionId": allow}}
+
+        if reject is not None:
+            return {"outcome": {"outcome": "selected", "optionId": reject}}
+        return {"outcome": {"outcome": "cancelled"}}
+
     async def _handle_server_request(self, msg: dict) -> None:
         mid = msg["id"]
         method = msg.get("method")
         if method == "session/request_permission":
-            params = msg.get("params") or {}
-            opts = params.get("options") or []
-            tc = params.get("toolCall") or {}
-            allow = next((o["optionId"] for o in opts if o.get("kind") in ("allow_once", "allow_always")), None)
-            reject = next((o["optionId"] for o in opts if o.get("kind") in ("reject_once", "reject_always")), None)
-            args = tc.get("args") or {}
-            is_freehand_mcp = (
-                tc.get("name") == "call_mcp_tool"
-                and args.get("ServerName") == "freehand"
-                and str(args.get("ToolName") or "") in self.allowed_tools
-            )
-            chosen = allow if is_freehand_mcp else (reject or allow)
-            self._write({"jsonrpc": "2.0", "id": mid, "result": {"outcome": {"outcome": "selected", "optionId": chosen}}})
+            result = self.decide_permission(msg.get("params") or {})
+            self._write({"jsonrpc": "2.0", "id": mid, "result": result})
         else:
             self._write({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unsupported: {method}"}})
         if self.proc and self.proc.stdin:
@@ -732,6 +897,7 @@ class ACPClient:
 
     async def close(self) -> None:
         self._closed = True
+        self.active_turn_id = None
         proc, self.proc = self.proc, None
         if proc is not None:
             try:
@@ -806,6 +972,7 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
             base_items = request["items"][:-len(items)] if items else []
             return {**request, "items": base_items}, INTERRUPTED
 
+    turn_id: int | None = None
     try:
         # Clear any stale notifications from previous setup calls
         while not acp.updates.empty():
@@ -813,6 +980,9 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
 
         blocks = prompt_blocks(items or request["items"])
         pid, pfut = acp.start_request("session/prompt", {"sessionId": acp.session_id, "prompt": blocks})
+        turn_id = pid
+        acp.active_turn_id = turn_id
+        mcp.set_active_turn(turn_id)
         if acp.proc and acp.proc.stdin:
             await acp.proc.stdin.drain()
         active_prompts: dict[asyncio.Future, int] = {pfut: pid}
@@ -855,14 +1025,13 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
             elif su == "tool_call":
                 close_thinking()
                 in_writing = False
-                if u.get("name") == "call_mcp_tool":
-                    args = u.get("args") or {}
-                    if args.get("ServerName") == "freehand":
-                        tname = str(args.get("ToolName") or "")
-                        cid = str(u.get("toolCallId") or "")
-                        emit(event="response.status", data={"phase": "tool_args", "tool": tname})
-                        if tname and cid:
-                            pending_call_ids.append((tname, cid))
+                parsed = parse_freehand_tool_call(u, mcp.tool_specs)
+                if parsed is not None:
+                    tname, _, _ = parsed
+                    cid = str(u.get("toolCallId") or "")
+                    emit(event="response.status", data={"phase": "tool_args", "tool": tname})
+                    if tname and cid:
+                        pending_call_ids.append((tname, cid))
             elif su == "usage_update":
                 tu = ((u.get("_meta") or {}).get("antigravity") or {}).get("turnUsage")
                 tracker.observe(tu, used=u.get("used"), turn_key=current_turn_key)
@@ -901,14 +1070,15 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
                 drain_updates()
 
             if tool_task in done and not tool_task.cancelled():
-                tname, targs, cfut = tool_task.result()
+                tname, targs, cfut, invalid_err = tool_task.result()
                 drain_updates()
                 close_thinking()
                 call_id = pop_call_id(tname)
                 call = {"id": call_id, "type": "function",
                         "function": {"name": tname, "arguments": json.dumps(targs, ensure_ascii=False)}}
                 output = {"role": "assistant", "content": text, "tool_calls": [call]}
-                response = tracker.response(output, resolved_model)
+                invalid_map = {call_id: f"{tname}: {invalid_err}; nothing was run"} if invalid_err else None
+                response = tracker.response(output, resolved_model, invalid_calls=invalid_map)
                 emit(result=response)
                 if control is not None:
                     control.in_handoff = True
@@ -974,12 +1144,30 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
             emit(interrupted=True)
             return request, INTERRUPTED
 
+        if last_stop_reason == "refusal":
+            resp = tracker.response({}, resolved_model, status="completed",
+                                    refusal={"type": "refusal"}, stop_reason="refusal")
+            emit(result=resp)
+            return None, None
+
+        if last_stop_reason in TRUNCATION_REASONS:
+            output = {"role": "assistant", "content": text}
+            resp = tracker.response(output, resolved_model, status="incomplete",
+                                    incomplete_details={"reason": last_stop_reason},
+                                    stop_reason=last_stop_reason)
+            emit(result=resp)
+            return request, output
+
         if not text:
             raise Problem("Antigravity ended without an answer. Check `agy login` and `agy usage`.", status=502)
         output = {"role": "assistant", "content": text}
-        emit(result=tracker.response(output, resolved_model))
+        emit(result=tracker.response(output, resolved_model, stop_reason=last_stop_reason))
         return request, output
     finally:
+        if turn_id is not None:
+            mcp.clear_turn_grants(turn_id)
+        mcp.set_active_turn(None)
+        acp.active_turn_id = None
         if control is not None:
             control.in_query = False
             control.in_handoff = False
@@ -988,7 +1176,7 @@ async def query(acp: ACPClient, request: dict, mcp: FreehandMCPServer, resolved_
 async def run(request: dict, control: _Control | None = None) -> None:
     cli = find_cli()
     if not cli:
-        raise Problem("Install Google Antigravity CLI (`agy`) and run `agy login` first.")
+        raise Problem("Install Google Antigravity CLI (`agy`) 1.6.4 or newer and run `agy login` first.")
 
     loop = asyncio.get_running_loop()
     while request:
@@ -997,18 +1185,20 @@ async def run(request: dict, control: _Control | None = None) -> None:
             emit(interrupted=True)
             return
         tool_specs = request.get("tools") or []
-        mcp = FreehandMCPServer(loop, tool_specs, control=control)
+        mcp = FreehandMCPServer(loop, tool_specs, control=control, require_grants=True)
         if tool_specs:
             mcp.start()
         with tempfile.TemporaryDirectory(prefix="freehand-agy-") as cwd:
-            acp = ACPClient(cli, cwd, {spec["name"] for spec in tool_specs}, loop)
+            acp = ACPClient(cli, cwd, mcp.tool_specs, loop, mcp=mcp)
             try:
                 await acp.start()
-                await acp.request("initialize", {
+                init_res = await acp.request("initialize", {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": {"name": "freehand", "version": "0.1.6"},
+                    "clientInfo": {"name": "freehand", "version": "0.2.1"},
                 }, timeout=30.0)
+                agent_ver = (init_res.get("agentInfo") or {}).get("version")
+                check_min_version(agent_ver)
                 mcp_servers = (
                     [{
                         "type": "http",
